@@ -1,0 +1,10 @@
+{
+  "name": "CerdasGerak — Arena Game Edukatif Interaktif",
+  "description": "Paket game edukatif interaktif berbahasa Indonesia untuk siswa SD, SMP, dan SMA dengan kontrol kamera (MediaPipe) dan permainan kelas tanpa kamera.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

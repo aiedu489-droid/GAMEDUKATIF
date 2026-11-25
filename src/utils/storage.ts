@@ -1,0 +1,297 @@
+import { DEFAULT_QUESTION_BANK, DEFAULT_STUDENTS } from '../data/questionBank';
+import { QuestionBank, ScoreRecord, TrueFalseQuestion } from '../types/game';
+
+const BANK_KEY = 'cerdasgerak_question_bank_v1';
+const SCORES_KEY = 'cerdasgerak_scores_v1';
+const STUDENTS_KEY = 'cerdasgerak_students_v1';
+const PROFILE_KEY = 'cerdasgerak_player_profile_v1';
+
+export function loadQuestionBank(): QuestionBank {
+  try {
+    const raw = localStorage.getItem(BANK_KEY);
+    if (!raw) return DEFAULT_QUESTION_BANK;
+    const parsed = JSON.parse(raw) as Partial<QuestionBank>;
+    return {
+      trueFalse: Array.isArray(parsed.trueFalse) && parsed.trueFalse.length > 0 ? parsed.trueFalse : DEFAULT_QUESTION_BANK.trueFalse,
+      multipleChoice: Array.isArray(parsed.multipleChoice) && parsed.multipleChoice.length > 0 ? parsed.multipleChoice : DEFAULT_QUESTION_BANK.multipleChoice,
+      matchPairs: Array.isArray(parsed.matchPairs) && parsed.matchPairs.length >= 6 ? parsed.matchPairs : DEFAULT_QUESTION_BANK.matchPairs,
+      sortDecks: Array.isArray(parsed.sortDecks) && parsed.sortDecks.length > 0 ? parsed.sortDecks : DEFAULT_QUESTION_BANK.sortDecks,
+      wordScramble: Array.isArray(parsed.wordScramble) && parsed.wordScramble.length > 0 ? parsed.wordScramble : DEFAULT_QUESTION_BANK.wordScramble,
+      traceItems: Array.isArray(parsed.traceItems) && parsed.traceItems.length > 0 ? parsed.traceItems : DEFAULT_QUESTION_BANK.traceItems,
+    };
+  } catch {
+    return DEFAULT_QUESTION_BANK;
+  }
+}
+
+export function saveQuestionBank(bank: QuestionBank): void {
+  try {
+    localStorage.setItem(BANK_KEY, JSON.stringify(bank));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function resetQuestionBank(): QuestionBank {
+  try {
+    localStorage.removeItem(BANK_KEY);
+  } catch {
+    // ignore
+  }
+  return DEFAULT_QUESTION_BANK;
+}
+
+export function loadScores(): ScoreRecord[] {
+  try {
+    const raw = localStorage.getItem(SCORES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveScoreRecord(record: Omit<ScoreRecord, 'id' | 'date'>): ScoreRecord[] {
+  const existing = loadScores();
+  const entry: ScoreRecord = {
+    ...record,
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    date: new Date().toISOString(),
+  };
+  const next = [entry, ...existing].slice(0, 200);
+  try {
+    localStorage.setItem(SCORES_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+export function clearScores(): void {
+  try {
+    localStorage.removeItem(SCORES_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function loadStudents(): string[] {
+  try {
+    const raw = localStorage.getItem(STUDENTS_KEY);
+    if (!raw) return DEFAULT_STUDENTS;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length >= 2 ? parsed : DEFAULT_STUDENTS;
+  } catch {
+    return DEFAULT_STUDENTS;
+  }
+}
+
+export function saveStudents(names: string[]): void {
+  try {
+    localStorage.setItem(STUDENTS_KEY, JSON.stringify(names));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadPlayerProfile(): { name: string; className: string } {
+  try {
+    const raw = localStorage.getItem(PROFILE_KEY);
+    if (!raw) return { name: '', className: '' };
+    const parsed = JSON.parse(raw);
+    return {
+      name: typeof parsed.name === 'string' ? parsed.name : '',
+      className: typeof parsed.className === 'string' ? parsed.className : '',
+    };
+  } catch {
+    return { name: '', className: '' };
+  }
+}
+
+export function savePlayerProfile(name: string, className: string): void {
+  try {
+    localStorage.setItem(PROFILE_KEY, JSON.stringify({ name, className }));
+  } catch {
+    // ignore
+  }
+}
+
+export function shuffleArray<T>(items: T[]): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+export function downloadScoresCSV(records: ScoreRecord[], filename = 'rekap_skor_cerdasgerak.csv'): void {
+  const escapeCSV = (val: string | number) => {
+    const s = String(val ?? '');
+    if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  };
+  const header = ['Tanggal', 'Nama Siswa', 'Kelas', 'Mode Game', 'Skor', 'Jumlah Benar', 'Total Soal'];
+  const rows = records.map((r) => [
+    new Date(r.date).toLocaleString('id-ID'),
+    r.playerName,
+    r.className || '-',
+    r.gameName,
+    r.score,
+    r.correctCount,
+    r.totalCount,
+  ]);
+  const csv = [header, ...rows].map((row) => row.map(escapeCSV).join(',')).join('\n');
+  const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export function downloadJSON(data: unknown, filename = 'bank_soal_cerdasgerak.json'): void {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export function generateJempolStandaloneHTML(questions: TrueFalseQuestion[]): string {
+  const safeQuestions = JSON.stringify(questions.slice(0, 20), null, 2);
+  return `<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Game Benar/Salah Jempol — File Tunggal</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background: #f4f7fb; color: #16233b; margin: 0; padding: 16px; }
+  .wrap { max-width: 820px; margin: 0 auto; background: #fff; border: 1px solid #dce4ee; border-radius: 16px; padding: 24px; }
+  h1 { margin: 0 0 8px; font-size: 24px; }
+  .btn { font-size: 16px; font-weight: 700; padding: 12px 22px; border-radius: 12px; border: none; cursor: pointer; }
+  .btn-primary { background: #2563eb; color: #fff; }
+  .btn-true { background: #059669; color: #fff; flex: 1; }
+  .btn-false { background: #dc2626; color: #fff; flex: 1; }
+  .video-box { position: relative; background: #0f172a; border-radius: 14px; overflow: hidden; aspect-ratio: 16/9; margin: 16px 0; }
+  video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+  .hud { display: flex; justify-content: space-between; font-weight: 700; margin-bottom: 12px; }
+  .row { display: flex; gap: 12px; margin-top: 12px; }
+  input { width: 100%; box-sizing: border-box; padding: 12px; font-size: 16px; border: 1px solid #cbd5e1; border-radius: 10px; margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Benar / Salah Jempol (Versi HTML Tunggal)</h1>
+  <p>Jempol ke atas = BENAR · Jempol ke bawah = SALAH (tahan 1,5 detik). Video hanya diproses di perangkat.</p>
+  <div id="start">
+    <input id="playerName" placeholder="Nama lengkap / panggilan siswa" />
+    <button class="btn btn-primary" onclick="startGame()">Mulai Bermain</button>
+  </div>
+  <div id="play" style="display:none">
+    <div class="hud"><span id="qIndex">Soal 1/10</span><span id="timer">15 dtk</span><span id="score">Skor: 0</span></div>
+    <h2 id="questionText"></h2>
+    <div class="video-box"><video id="cam" autoplay playsinline muted></video></div>
+    <div id="status">Memuat kamera & MediaPipe...</div>
+    <div class="row">
+      <button class="btn btn-true" onclick="submitAnswer(true)">👍 BENAR</button>
+      <button class="btn btn-false" onclick="submitAnswer(false)">👎 SALAH</button>
+    </div>
+    <p id="feedback"></p>
+  </div>
+  <div id="result" style="display:none">
+    <h2 id="finalScore"></h2>
+    <button class="btn btn-primary" onclick="downloadCSV()">Unduh CSV Skor</button>
+    <button class="btn" onclick="location.reload()">Main Lagi</button>
+  </div>
+</div>
+<script type="module">
+import { FilesetResolver, GestureRecognizer } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm/vision_bundle.mjs";
+const BANK_SOAL = ${safeQuestions};
+let deck = [], idx = 0, score = 0, timer = 15, iv = null, recognizer = null, locked = false, holdStart = 0, lastGest = '';
+window.startGame = async () => {
+  const name = document.getElementById('playerName').value.trim() || 'Siswa';
+  window._player = name;
+  deck = [...BANK_SOAL].sort(() => Math.random() - 0.5).slice(0, 10);
+  document.getElementById('start').style.display = 'none';
+  document.getElementById('play').style.display = 'block';
+  showQ();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+    const v = document.getElementById('cam');
+    v.srcObject = stream;
+    const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    recognizer = await GestureRecognizer.createFromOptions(vision, {
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task" },
+      runningMode: "VIDEO", numHands: 1
+    });
+    document.getElementById('status').textContent = 'Kamera siap! Acungkan jempol.';
+    loop();
+  } catch (e) {
+    document.getElementById('status').textContent = 'Kamera tidak aktif. Gunakan tombol BENAR / SALAH di bawah.';
+  }
+};
+function loop() {
+  const v = document.getElementById('cam');
+  if (recognizer && v.readyState >= 2 && !locked) {
+    const res = recognizer.recognizeForVideo(v, performance.now());
+    const g = res.gestures?.[0]?.[0]?.categoryName || 'None';
+    if (g === 'Thumb_Up' || g === 'Thumb_Down') {
+      if (g !== lastGest) { lastGest = g; holdStart = performance.now(); }
+      const pct = Math.min(100, Math.round(((performance.now() - holdStart) / 1500) * 100));
+      document.getElementById('status').textContent = (g === 'Thumb_Up' ? '👍 BENAR' : '👎 SALAH') + ' (' + pct + '%)';
+      if (performance.now() - holdStart >= 1500) submitAnswer(g === 'Thumb_Up');
+    } else {
+      lastGest = ''; holdStart = 0;
+      document.getElementById('status').textContent = 'Gestur: ' + g;
+    }
+  }
+  requestAnimationFrame(loop);
+}
+function showQ() {
+  if (idx >= deck.length) return finish();
+  locked = false; timer = 15;
+  document.getElementById('qIndex').textContent = 'Soal ' + (idx + 1) + '/' + deck.length;
+  document.getElementById('questionText').textContent = deck[idx].statement;
+  document.getElementById('feedback').textContent = '';
+  clearInterval(iv);
+  iv = setInterval(() => {
+    timer--; document.getElementById('timer').textContent = timer + ' dtk';
+    if (timer <= 0) submitAnswer(null);
+  }, 1000);
+}
+window.submitAnswer = (ans) => {
+  if (locked) return;
+  locked = true; clearInterval(iv);
+  const ok = ans !== null && ans === deck[idx].answer;
+  if (ok) score += 10;
+  document.getElementById('score').textContent = 'Skor: ' + score;
+  document.getElementById('feedback').textContent = (ok ? 'Benar! ' : 'Kurang tepat. ') + deck[idx].explanation;
+  setTimeout(() => { idx++; showQ(); }, 2000);
+};
+function finish() {
+  document.getElementById('play').style.display = 'none';
+  document.getElementById('result').style.display = 'block';
+  document.getElementById('finalScore').textContent = window._player + ' — Skor Akhir: ' + score;
+  const saved = JSON.parse(localStorage.getItem('jempol_scores') || '[]');
+  saved.push({ tanggal: new Date().toLocaleString('id-ID'), nama: window._player, skor: score });
+  localStorage.setItem('jempol_scores', JSON.stringify(saved));
+}
+window.downloadCSV = () => {
+  const saved = JSON.parse(localStorage.getItem('jempol_scores') || '[]');
+  const csv = 'Tanggal,Nama,Skor\\n' + saved.map(r => \`"\${r.tanggal}","\${r.nama}",\${r.skor}\`).join('\\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  a.download = 'skor_jempol.csv'; a.click();
+};
+</script>
+</body>
+</html>`;
+}
