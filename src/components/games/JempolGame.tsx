@@ -1,32 +1,43 @@
 import { Camera, CheckCircle2, ThumbsDown, ThumbsUp, XCircle } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { buildProgressiveDeck, getLevelForIndex } from '../../data/questionBank';
 import { GameResult, TrueFalseQuestion } from '../../types/game';
 import { soundFX } from '../../utils/audio';
 import { getGestureRecognizer } from '../../utils/mediapipe';
-import { shuffleArray } from '../../utils/storage';
 import { GameHud } from '../GameHud';
 
 interface JempolGameProps {
   playerName: string;
   questions: TrueFalseQuestion[];
+  seenIds: Set<string>;
+  onQuestionsSeen: (ids: string[]) => void;
   onFinish: (result: GameResult) => void;
   onExit: () => void;
 }
 
 const TOTAL_ROUNDS = 10;
-const QUESTION_SECONDS = 15;
 const HOLD_MS = 1500;
 
-export function JempolGame({ playerName, questions, onFinish, onExit }: JempolGameProps) {
-  const [deck] = useState<TrueFalseQuestion[]>(() => shuffleArray(questions).slice(0, TOTAL_ROUNDS));
+export function JempolGame({
+  playerName,
+  questions,
+  seenIds,
+  onQuestionsSeen,
+  onFinish,
+  onExit,
+}: JempolGameProps) {
+  const [deck] = useState<TrueFalseQuestion[]>(() =>
+    buildProgressiveDeck(questions, seenIds, TOTAL_ROUNDS)
+  );
   const [index, setIndex] = useState(0);
+  const levelMeta = getLevelForIndex(index, deck.length);
+
   const [score, setScore] = useState(0);
   const [correctCount, setCorrectCount] = useState(0);
-  const [timeLeft, setTimeLeft] = useState(QUESTION_SECONDS);
+  const [timeLeft, setTimeLeft] = useState(levelMeta.seconds);
   const [phase, setPhase] = useState<'ANSWERING' | 'FEEDBACK' | 'WAIT_LOWER_HAND'>('ANSWERING');
-  const [lastOutcome, setLastOutcome] = useState<{ correct: boolean; picked: boolean | null } | null>(null);
+  const [lastOutcome, setLastOutcome] = useState<{ correct: boolean; picked: boolean | null; pts: number } | null>(null);
 
-  // Camera & MediaPipe state
   const [camStatus, setCamStatus] = useState<'loading' | 'ready' | 'fallback'>('loading');
   const [camMessage, setCamMessage] = useState('Menyiapkan kamera dan pengenal gestur...');
   const [detectedGesture, setDetectedGesture] = useState<string>('Menunggu tangan...');
@@ -56,12 +67,14 @@ export function JempolGame({ playerName, questions, onFinish, onExit }: JempolGa
         score: scoreRef.current,
         correctCount: correctRef.current,
         totalCount: deck.length,
-        summaryNote: 'Hebat! Semua pernyataan Benar/Salah telah diselesaikan.',
+        questionTypeForRefresh: 'trueFalse',
+        summaryNote: 'Hebat! Semua pernyataan Benar/Salah dengan level bertahap telah selesai.',
       });
       return;
     }
+    const nextLvl = getLevelForIndex(nextIdx, deck.length);
     setIndex(nextIdx);
-    setTimeLeft(QUESTION_SECONDS);
+    setTimeLeft(nextLvl.seconds);
     setLastOutcome(null);
     setHoldGesture(null);
     setHoldProgress(0);
@@ -73,24 +86,26 @@ export function JempolGame({ playerName, questions, onFinish, onExit }: JempolGa
     (picked: boolean | null) => {
       if (phaseRef.current !== 'ANSWERING') return;
       const q = deck[indexRef.current];
+      const lvl = getLevelForIndex(indexRef.current, deck.length);
+      onQuestionsSeen([q.id]);
       const isCorrect = picked !== null && picked === q.answer;
+      const gained = isCorrect ? lvl.basePoints : 0;
       if (isCorrect) {
         soundFX.playCorrect();
-        setScore((s) => s + 10);
+        setScore((s) => s + gained);
         setCorrectCount((c) => c + 1);
       } else {
         soundFX.playWrong();
       }
-      setLastOutcome({ correct: isCorrect, picked });
+      setLastOutcome({ correct: isCorrect, picked, pts: gained });
       setHoldGesture(null);
       setHoldProgress(0);
       holdTargetRef.current = null;
       setPhase('FEEDBACK');
     },
-    [deck]
+    [deck, onQuestionsSeen]
   );
 
-  // Keyboard fallback (B = Benar, S = Salah, Arrows)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (phaseRef.current !== 'ANSWERING') return;
@@ -107,7 +122,6 @@ export function JempolGame({ playerName, questions, onFinish, onExit }: JempolGa
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [submitAnswer]);
 
-  // Question countdown timer (15s)
   useEffect(() => {
     if (phase !== 'ANSWERING') return;
     const iv = window.setInterval(() => {
@@ -117,14 +131,13 @@ export function JempolGame({ playerName, questions, onFinish, onExit }: JempolGa
           submitAnswer(null);
           return 0;
         }
-        if (prev <= 6) soundFX.playTick();
+        if (prev <= 5) soundFX.playTick();
         return prev - 1;
       });
     }, 1000);
     return () => window.clearInterval(iv);
   }, [phase, index, submitAnswer]);
 
-  // Feedback -> Wait for hand lowered (or auto-next in fallback)
   useEffect(() => {
     if (phase !== 'FEEDBACK') return;
     const t = window.setTimeout(() => {
@@ -137,7 +150,6 @@ export function JempolGame({ playerName, questions, onFinish, onExit }: JempolGa
     return () => window.clearTimeout(t);
   }, [phase, camStatus, advanceQuestion]);
 
-  // Camera + MediaPipe GestureRecognizer loop
   useEffect(() => {
     let active = true;
     let rafId = 0;
@@ -260,22 +272,20 @@ export function JempolGame({ playerName, questions, onFinish, onExit }: JempolGa
         progressLabel={`Soal ${index + 1}/${deck.length}`}
         score={score}
         timer={phase === 'ANSWERING' ? timeLeft : null}
-        extraMetric={currentQuestion?.subject}
+        extraMetric={`Lv.${levelMeta.level} ${levelMeta.label}`}
         onExit={onExit}
       />
 
       <main className="w-full max-w-5xl mx-auto px-4 flex-1 flex flex-col justify-center gap-5 py-2">
-        {/* Question Card */}
         <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-7 text-center space-y-2">
           <div className="text-xs font-semibold text-slate-500">
-            Pernyataan {index + 1} · {currentQuestion.subject} · {currentQuestion.grade}
+            Pernyataan {index + 1} · {currentQuestion.subject} · {currentQuestion.grade} · Level {levelMeta.level} (+{levelMeta.basePoints} poin)
           </div>
           <h2 className="font-display text-xl sm:text-2xl md:text-3xl font-bold text-[#16233B] leading-snug max-w-3xl mx-auto">
             {currentQuestion.statement}
           </h2>
         </section>
 
-        {/* Camera + Progress Ring Stage */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
           <div className="lg:col-span-7 relative bg-[#16233B] rounded-2xl overflow-hidden border border-slate-300 aspect-[16/10] flex items-center justify-center">
             <video
@@ -295,27 +305,18 @@ export function JempolGame({ playerName, questions, onFinish, onExit }: JempolGa
               </div>
             )}
 
-            {/* Top-left gesture label inside dark scrim */}
             <div className="absolute top-3 left-3 right-3 flex items-center justify-between gap-2 pointer-events-none">
               <span className="px-3 py-1.5 rounded-lg bg-[#16233B]/80 text-white text-xs font-semibold">
                 {camStatus === 'ready' ? detectedGesture : camMessage}
               </span>
             </div>
 
-            {/* Hold Progress Ring Overlay */}
             {holdGesture && phase === 'ANSWERING' && (
               <div className="absolute inset-0 flex items-center justify-center pointer-events-none bg-[#16233B]/25">
                 <div className="bg-white/95 rounded-2xl p-4 flex flex-col items-center gap-2 border border-slate-200">
                   <div className="relative w-24 h-24 flex items-center justify-center">
                     <svg className="w-24 h-24 -rotate-90" viewBox="0 0 96 96">
-                      <circle
-                        cx="48"
-                        cy="48"
-                        r={radius}
-                        stroke="#E2E8F0"
-                        strokeWidth="8"
-                        fill="none"
-                      />
+                      <circle cx="48" cy="48" r={radius} stroke="#E2E8F0" strokeWidth="8" fill="none" />
                       <circle
                         cx="48"
                         cy="48"
@@ -343,7 +344,6 @@ export function JempolGame({ playerName, questions, onFinish, onExit }: JempolGa
               </div>
             )}
 
-            {/* Lower-hand prompt */}
             {phase === 'WAIT_LOWER_HAND' && (
               <div className="absolute inset-0 flex items-center justify-center bg-[#16233B]/75 p-4 text-center">
                 <div className="bg-white rounded-2xl p-5 max-w-sm space-y-3">
@@ -365,7 +365,6 @@ export function JempolGame({ playerName, questions, onFinish, onExit }: JempolGa
             )}
           </div>
 
-          {/* Right Panel: Feedback or Backup Touch/Click Controls */}
           <div className="lg:col-span-5 flex flex-col justify-between gap-4 bg-white border border-slate-200 rounded-2xl p-5">
             {phase === 'FEEDBACK' && lastOutcome ? (
               <div className="flex-1 flex flex-col justify-center space-y-3">
@@ -383,7 +382,7 @@ export function JempolGame({ playerName, questions, onFinish, onExit }: JempolGa
                     {lastOutcome.picked === null
                       ? 'Waktu Habis!'
                       : lastOutcome.correct
-                      ? 'Jawaban Benar! +10'
+                      ? `Jawaban Benar! +${lastOutcome.pts}`
                       : 'Kurang Tepat'}
                   </h3>
                 </div>

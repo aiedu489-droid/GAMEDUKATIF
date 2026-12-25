@@ -1,10 +1,21 @@
 import { DEFAULT_QUESTION_BANK, DEFAULT_STUDENTS } from '../data/questionBank';
-import { QuestionBank, ScoreRecord, TrueFalseQuestion } from '../types/game';
+import {
+  CacheMetadata,
+  GradeFilter,
+  MatchPair,
+  MultipleChoiceQuestion,
+  QuestionBank,
+  ScoreRecord,
+  TrueFalseQuestion,
+  WordScrambleItem,
+} from '../types/game';
 
-const BANK_KEY = 'cerdasgerak_question_bank_v1';
+const BANK_KEY = 'cerdasgerak_question_bank_v2';
+const CACHE_META_KEY = 'cerdasgerak_cache_meta_v1';
+const SEEN_KEY = 'cerdasgerak_seen_questions_v1';
 const SCORES_KEY = 'cerdasgerak_scores_v1';
 const STUDENTS_KEY = 'cerdasgerak_students_v1';
-const PROFILE_KEY = 'cerdasgerak_player_profile_v1';
+const PROFILE_KEY = 'cerdasgerak_player_profile_v2';
 
 export function loadQuestionBank(): QuestionBank {
   try {
@@ -12,12 +23,30 @@ export function loadQuestionBank(): QuestionBank {
     if (!raw) return DEFAULT_QUESTION_BANK;
     const parsed = JSON.parse(raw) as Partial<QuestionBank>;
     return {
-      trueFalse: Array.isArray(parsed.trueFalse) && parsed.trueFalse.length > 0 ? parsed.trueFalse : DEFAULT_QUESTION_BANK.trueFalse,
-      multipleChoice: Array.isArray(parsed.multipleChoice) && parsed.multipleChoice.length > 0 ? parsed.multipleChoice : DEFAULT_QUESTION_BANK.multipleChoice,
-      matchPairs: Array.isArray(parsed.matchPairs) && parsed.matchPairs.length >= 6 ? parsed.matchPairs : DEFAULT_QUESTION_BANK.matchPairs,
-      sortDecks: Array.isArray(parsed.sortDecks) && parsed.sortDecks.length > 0 ? parsed.sortDecks : DEFAULT_QUESTION_BANK.sortDecks,
-      wordScramble: Array.isArray(parsed.wordScramble) && parsed.wordScramble.length > 0 ? parsed.wordScramble : DEFAULT_QUESTION_BANK.wordScramble,
-      traceItems: Array.isArray(parsed.traceItems) && parsed.traceItems.length > 0 ? parsed.traceItems : DEFAULT_QUESTION_BANK.traceItems,
+      trueFalse:
+        Array.isArray(parsed.trueFalse) && parsed.trueFalse.length > 0
+          ? parsed.trueFalse
+          : DEFAULT_QUESTION_BANK.trueFalse,
+      multipleChoice:
+        Array.isArray(parsed.multipleChoice) && parsed.multipleChoice.length > 0
+          ? parsed.multipleChoice
+          : DEFAULT_QUESTION_BANK.multipleChoice,
+      matchPairs:
+        Array.isArray(parsed.matchPairs) && parsed.matchPairs.length >= 6
+          ? parsed.matchPairs
+          : DEFAULT_QUESTION_BANK.matchPairs,
+      sortDecks:
+        Array.isArray(parsed.sortDecks) && parsed.sortDecks.length > 0
+          ? parsed.sortDecks
+          : DEFAULT_QUESTION_BANK.sortDecks,
+      wordScramble:
+        Array.isArray(parsed.wordScramble) && parsed.wordScramble.length > 0
+          ? parsed.wordScramble
+          : DEFAULT_QUESTION_BANK.wordScramble,
+      traceItems:
+        Array.isArray(parsed.traceItems) && parsed.traceItems.length > 0
+          ? parsed.traceItems
+          : DEFAULT_QUESTION_BANK.traceItems,
     };
   } catch {
     return DEFAULT_QUESTION_BANK;
@@ -27,6 +56,7 @@ export function loadQuestionBank(): QuestionBank {
 export function saveQuestionBank(bank: QuestionBank): void {
   try {
     localStorage.setItem(BANK_KEY, JSON.stringify(bank));
+    saveCacheMeta(computeCacheMeta(bank));
   } catch {
     // ignore quota errors
   }
@@ -35,10 +65,241 @@ export function saveQuestionBank(bank: QuestionBank): void {
 export function resetQuestionBank(): QuestionBank {
   try {
     localStorage.removeItem(BANK_KEY);
+    localStorage.removeItem(CACHE_META_KEY);
   } catch {
     // ignore
   }
   return DEFAULT_QUESTION_BANK;
+}
+
+export function computeCacheMeta(bank: QuestionBank): CacheMetadata {
+  const allItems = [
+    ...bank.trueFalse,
+    ...bank.multipleChoice,
+    ...bank.matchPairs,
+    ...bank.wordScramble,
+  ];
+  const uploadedCount = allItems.filter((it) => it.source === 'upload').length;
+  const geminiCount = allItems.filter((it) => it.source === 'gemini').length;
+  return {
+    lastUpdated: uploadedCount > 0 || geminiCount > 0 ? new Date().toISOString() : null,
+    uploadedCount,
+    geminiCount,
+  };
+}
+
+export function loadCacheMeta(bank?: QuestionBank): CacheMetadata {
+  try {
+    const raw = localStorage.getItem(CACHE_META_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as CacheMetadata;
+      return {
+        lastUpdated: parsed.lastUpdated || null,
+        uploadedCount: Number(parsed.uploadedCount) || 0,
+        geminiCount: Number(parsed.geminiCount) || 0,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return bank ? computeCacheMeta(bank) : { lastUpdated: null, uploadedCount: 0, geminiCount: 0 };
+}
+
+export function saveCacheMeta(meta: CacheMetadata): void {
+  try {
+    localStorage.setItem(CACHE_META_KEY, JSON.stringify(meta));
+  } catch {
+    // ignore
+  }
+}
+
+export function clearCustomCachedQuestions(bank: QuestionBank): QuestionBank {
+  const keepDefault = <T extends { source?: string }>(list: T[], fallback: T[]): T[] => {
+    const filtered = list.filter((it) => it.source !== 'gemini' && it.source !== 'upload');
+    return filtered.length > 0 ? filtered : fallback;
+  };
+  const next: QuestionBank = {
+    trueFalse: keepDefault(bank.trueFalse, DEFAULT_QUESTION_BANK.trueFalse),
+    multipleChoice: keepDefault(bank.multipleChoice, DEFAULT_QUESTION_BANK.multipleChoice),
+    matchPairs: keepDefault(bank.matchPairs, DEFAULT_QUESTION_BANK.matchPairs),
+    sortDecks: keepDefault(bank.sortDecks, DEFAULT_QUESTION_BANK.sortDecks),
+    wordScramble: keepDefault(bank.wordScramble, DEFAULT_QUESTION_BANK.wordScramble),
+    traceItems: bank.traceItems,
+  };
+  saveQuestionBank(next);
+  return next;
+}
+
+export function loadSeenQuestionIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(SEEN_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return new Set(Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function markQuestionsSeen(ids: string[]): Set<string> {
+  const current = loadSeenQuestionIds();
+  ids.forEach((id) => {
+    if (id) current.add(id);
+  });
+  const trimmed = Array.from(current).slice(-500);
+  try {
+    localStorage.setItem(SEEN_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore
+  }
+  return new Set(trimmed);
+}
+
+export function clearSeenQuestionIds(): Set<string> {
+  try {
+    localStorage.removeItem(SEEN_KEY);
+  } catch {
+    // ignore
+  }
+  return new Set();
+}
+
+export function mergeUploadedBank(
+  current: QuestionBank,
+  incoming: Partial<QuestionBank>,
+  mode: 'merge' | 'replace' = 'merge'
+): QuestionBank {
+  const tagUpload = <T extends { source?: string; id?: string }>(arr: T[] | undefined, prefix: string): T[] => {
+    if (!Array.isArray(arr)) return [];
+    const stamp = Date.now();
+    return arr.map((it, idx) => ({
+      ...it,
+      id: it.id || `up-${prefix}-${stamp}-${idx}`,
+      source: 'upload' as const,
+    }));
+  };
+
+  if (mode === 'replace') {
+    const upTF = tagUpload(incoming.trueFalse, 'tf');
+    const upMC = tagUpload(incoming.multipleChoice, 'mc');
+    const upMP = tagUpload(incoming.matchPairs, 'mp');
+    const upWS = tagUpload(incoming.wordScramble, 'ws');
+    return {
+      trueFalse: upTF.length > 0 ? upTF : current.trueFalse,
+      multipleChoice: upMC.length > 0 ? upMC : current.multipleChoice,
+      matchPairs: upMP.length >= 6 ? upMP : current.matchPairs,
+      sortDecks: Array.isArray(incoming.sortDecks) && incoming.sortDecks.length > 0 ? incoming.sortDecks : current.sortDecks,
+      wordScramble: upWS.length > 0 ? upWS : current.wordScramble,
+      traceItems: Array.isArray(incoming.traceItems) && incoming.traceItems.length > 0 ? incoming.traceItems : current.traceItems,
+    };
+  }
+
+  const dedupeByText = <T>(existing: T[], added: T[], getText: (item: T) => string): T[] => {
+    const seen = new Set(existing.map((e) => getText(e).toLowerCase().trim()));
+    const fresh = added.filter((a) => {
+      const k = getText(a).toLowerCase().trim();
+      if (!k || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    return [...fresh, ...existing];
+  };
+
+  return {
+    trueFalse: dedupeByText(
+      current.trueFalse,
+      tagUpload(incoming.trueFalse, 'tf') as TrueFalseQuestion[],
+      (q) => q.statement
+    ),
+    multipleChoice: dedupeByText(
+      current.multipleChoice,
+      tagUpload(incoming.multipleChoice, 'mc') as MultipleChoiceQuestion[],
+      (q) => q.question
+    ),
+    matchPairs: dedupeByText(
+      current.matchPairs,
+      tagUpload(incoming.matchPairs, 'mp') as MatchPair[],
+      (q) => `${q.prompt}|${q.match}`
+    ),
+    sortDecks:
+      Array.isArray(incoming.sortDecks) && incoming.sortDecks.length > 0
+        ? [...incoming.sortDecks, ...current.sortDecks]
+        : current.sortDecks,
+    wordScramble: dedupeByText(
+      current.wordScramble,
+      tagUpload(incoming.wordScramble, 'ws') as WordScrambleItem[],
+      (q) => q.word
+    ),
+    traceItems: current.traceItems,
+  };
+}
+
+export function mergeGeneratedQuestions(
+  current: QuestionBank,
+  questionType: 'trueFalse' | 'multipleChoice' | 'matchPairs' | 'wordScramble',
+  items: unknown[],
+  replaceSeenIds?: Set<string>
+): QuestionBank {
+  if (questionType === 'trueFalse') {
+    const base = replaceSeenIds
+      ? current.trueFalse.filter((q) => !replaceSeenIds.has(q.id))
+      : current.trueFalse;
+    const incoming = items as TrueFalseQuestion[];
+    return { ...current, trueFalse: [...incoming, ...base] };
+  }
+  if (questionType === 'multipleChoice') {
+    const base = replaceSeenIds
+      ? current.multipleChoice.filter((q) => !replaceSeenIds.has(q.id))
+      : current.multipleChoice;
+    const incoming = items as MultipleChoiceQuestion[];
+    return { ...current, multipleChoice: [...incoming, ...base] };
+  }
+  if (questionType === 'matchPairs') {
+    const base = replaceSeenIds
+      ? current.matchPairs.filter((q) => !replaceSeenIds.has(q.id))
+      : current.matchPairs;
+    const incoming = items as MatchPair[];
+    return { ...current, matchPairs: [...incoming, ...base] };
+  }
+  const base = replaceSeenIds
+    ? current.wordScramble.filter((q) => !replaceSeenIds.has(q.id))
+    : current.wordScramble;
+  const incoming = items as WordScrambleItem[];
+  return { ...current, wordScramble: [...incoming, ...base] };
+}
+
+export interface GenerateGeminiPayload {
+  questionType: 'trueFalse' | 'multipleChoice' | 'matchPairs' | 'wordScramble';
+  subject: string;
+  grade: string;
+  difficulty: 'Mudah' | 'Sedang' | 'Sulit' | 'Berjenjang';
+  topic?: string;
+  count: number;
+  excludeStatements?: string[];
+  sourceText?: string;
+  fileData?: { mimeType: string; base64: string };
+}
+
+export async function generateQuestionsWithGemini(
+  payload: GenerateGeminiPayload
+): Promise<{ questionType: GenerateGeminiPayload['questionType']; items: unknown[] }> {
+  const res = await fetch('/api/gemini/generate-questions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    questionType?: GenerateGeminiPayload['questionType'];
+    items?: unknown[];
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || `Gagal terhubung ke server Gemini (HTTP ${res.status}).`);
+  }
+  return {
+    questionType: data.questionType || payload.questionType,
+    items: Array.isArray(data.items) ? data.items : [],
+  };
 }
 
 export function loadScores(): ScoreRecord[] {
@@ -95,23 +356,26 @@ export function saveStudents(names: string[]): void {
   }
 }
 
-export function loadPlayerProfile(): { name: string; className: string } {
+export function loadPlayerProfile(): { name: string; className: string; grade: GradeFilter } {
   try {
     const raw = localStorage.getItem(PROFILE_KEY);
-    if (!raw) return { name: '', className: '' };
+    if (!raw) return { name: '', className: '', grade: 'Semua Jenjang' };
     const parsed = JSON.parse(raw);
+    const gradeVal = parsed.grade;
+    const validGrades: GradeFilter[] = ['Semua Jenjang', 'SD', 'SMP', 'SMA'];
     return {
       name: typeof parsed.name === 'string' ? parsed.name : '',
       className: typeof parsed.className === 'string' ? parsed.className : '',
+      grade: validGrades.includes(gradeVal) ? gradeVal : 'Semua Jenjang',
     };
   } catch {
-    return { name: '', className: '' };
+    return { name: '', className: '', grade: 'Semua Jenjang' };
   }
 }
 
-export function savePlayerProfile(name: string, className: string): void {
+export function savePlayerProfile(name: string, className: string, grade: GradeFilter = 'Semua Jenjang'): void {
   try {
-    localStorage.setItem(PROFILE_KEY, JSON.stringify({ name, className }));
+    localStorage.setItem(PROFILE_KEY, JSON.stringify({ name, className, grade }));
   } catch {
     // ignore
   }
@@ -134,11 +398,12 @@ export function downloadScoresCSV(records: ScoreRecord[], filename = 'rekap_skor
     }
     return s;
   };
-  const header = ['Tanggal', 'Nama Siswa', 'Kelas', 'Mode Game', 'Skor', 'Jumlah Benar', 'Total Soal'];
+  const header = ['Tanggal', 'Nama Siswa', 'Kelas', 'Jenjang', 'Mode Game', 'Skor', 'Jumlah Benar', 'Total Soal'];
   const rows = records.map((r) => [
     new Date(r.date).toLocaleString('id-ID'),
     r.playerName,
     r.className || '-',
+    r.grade || '-',
     r.gameName,
     r.score,
     r.correctCount,
@@ -295,3 +560,32 @@ window.downloadCSV = () => {
 </body>
 </html>`;
 }
+
+export function pickAutoPlayerNames(
+  students: string[],
+  count: number,
+  preferredFirst?: string,
+  randomize = false
+): string[] {
+  const cleanFirst = (preferredFirst || '').trim();
+  const cleanRoster = students.map((s) => s.trim()).filter(Boolean);
+  const pool = randomize ? shuffleArray(cleanRoster) : cleanRoster;
+  const result: string[] = [];
+
+  if (!randomize && cleanFirst && cleanFirst.toLowerCase() !== 'siswa') {
+    result.push(cleanFirst);
+  }
+
+  for (const name of pool) {
+    if (result.length >= count) break;
+    if (!result.some((r) => r.toLowerCase() === name.toLowerCase())) {
+      result.push(name);
+    }
+  }
+
+  while (result.length < count) {
+    result.push(`Pemain ${result.length + 1}`);
+  }
+  return result;
+}
+

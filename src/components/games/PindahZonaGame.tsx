@@ -1,41 +1,55 @@
 import { AlertTriangle, Camera, Users } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { buildProgressiveDeck, getLevelForIndex } from '../../data/questionBank';
 import { GameResult, TrueFalseQuestion } from '../../types/game';
 import { soundFX } from '../../utils/audio';
 import { getPoseLandmarker } from '../../utils/mediapipe';
-import { shuffleArray } from '../../utils/storage';
+import { pickAutoPlayerNames } from '../../utils/storage';
 import { GameHud } from '../GameHud';
 
 interface PindahZonaGameProps {
   playerName: string;
+  students?: string[];
   questions: TrueFalseQuestion[];
+  seenIds: Set<string>;
+  onQuestionsSeen: (ids: string[]) => void;
   onFinish: (result: GameResult) => void;
   onExit: () => void;
 }
 
 interface TrackedBody {
   id: number;
-  cx: number; // 0..1 mirrored screen X (left = <0.5 = SALAH, right = >=0.5 = BENAR)
+  cx: number;
   topY: number;
 }
 
 const TOTAL_ROUNDS = 8;
-const COUNTDOWN_SECONDS = 5;
 
 export function PindahZonaGame({
   playerName,
+  students = [],
   questions,
+  seenIds,
+  onQuestionsSeen,
   onFinish,
   onExit,
 }: PindahZonaGameProps) {
-  const [deck] = useState<TrueFalseQuestion[]>(() => shuffleArray(questions).slice(0, TOTAL_ROUNDS));
+  const [deck] = useState<TrueFalseQuestion[]>(() =>
+    buildProgressiveDeck(questions, seenIds, TOTAL_ROUNDS)
+  );
   const [playerCount, setPlayerCount] = useState(2);
+  const [playerNames, setPlayerNames] = useState<string[]>(() =>
+    pickAutoPlayerNames(students, 4, playerName, false)
+  );
   const [scores, setScores] = useState<number[]>([0, 0, 0, 0]);
   const [corrects, setCorrects] = useState<number[]>([0, 0, 0, 0]);
   const [manualPicks, setManualPicks] = useState<(boolean | null)[]>([null, null, null, null]);
 
   const [index, setIndex] = useState(0);
-  const [timeLeft, setTimeLeft] = useState(COUNTDOWN_SECONDS);
+  const levelMeta = getLevelForIndex(index, deck.length);
+  const countdownForLevel = levelMeta.level === 1 ? 6 : levelMeta.level === 2 ? 5 : 4;
+
+  const [timeLeft, setTimeLeft] = useState(countdownForLevel);
   const [phase, setPhase] = useState<'COUNTDOWN' | 'FEEDBACK'>('COUNTDOWN');
   const [camStatus, setCamStatus] = useState<'loading' | 'ready' | 'fallback'>('loading');
   const [bodies, setBodies] = useState<TrackedBody[]>([]);
@@ -58,6 +72,8 @@ export function PindahZonaGame({
   correctsRef.current = corrects;
   const playerCountRef = useRef(playerCount);
   playerCountRef.current = playerCount;
+  const namesRef = useRef(playerNames);
+  namesRef.current = playerNames;
 
   const currentQ = deck[index];
 
@@ -65,6 +81,8 @@ export function PindahZonaGame({
     if (phaseRef.current !== 'COUNTDOWN') return;
     setPhase('FEEDBACK');
     const q = deck[indexRef.current];
+    onQuestionsSeen([q.id]);
+    const lvl = getLevelForIndex(indexRef.current, deck.length);
     const count = playerCountRef.current;
     const detected = bodiesRef.current;
 
@@ -79,11 +97,12 @@ export function PindahZonaGame({
       }
       const isOk = zoneChoice !== null && zoneChoice === q.answer;
       if (isOk) {
-        nextScores[i] += 10;
+        nextScores[i] += lvl.basePoints;
         nextCorrects[i] += 1;
       }
+      const label = namesRef.current[i].trim() || `P${i + 1}`;
       summaryParts.push(
-        `P${i + 1}: ${zoneChoice === null ? 'Tidak terbaca' : isOk ? 'Benar (+10)' : 'Salah'}`
+        `${label}: ${zoneChoice === null ? 'Tidak terbaca' : isOk ? `Benar (+${lvl.basePoints})` : 'Salah'}`
       );
     }
 
@@ -94,7 +113,7 @@ export function PindahZonaGame({
     setScores(nextScores);
     setCorrects(nextCorrects);
     setRoundReport(summaryParts.join(' · '));
-  }, [deck]);
+  }, [deck, onQuestionsSeen]);
 
   const nextRound = useCallback(() => {
     const nextIdx = indexRef.current + 1;
@@ -103,18 +122,22 @@ export function PindahZonaGame({
       const activeScores = scoresRef.current.slice(0, playerCountRef.current);
       const best = Math.max(...activeScores);
       const winnerIdx = activeScores.indexOf(best);
+      const winnerName = namesRef.current[winnerIdx]?.trim() || `Pemain ${winnerIdx + 1}`;
       onFinish({
         score: best,
         correctCount: correctsRef.current[winnerIdx],
         totalCount: deck.length,
-        summaryNote: `Pemenang: Pemain ${winnerIdx + 1} dengan ${best} poin! (${activeScores
-          .map((s, i) => `P${i + 1}: ${s}`)
+        questionTypeForRefresh: 'trueFalse',
+        summaryNote: `Pemenang: ${winnerName} dengan ${best} poin! (${activeScores
+          .map((s, i) => `${namesRef.current[i]?.trim() || `P${i + 1}`}: ${s}`)
           .join(', ')})`,
       });
       return;
     }
+    const nextLvl = getLevelForIndex(nextIdx, deck.length);
+    const nextSec = nextLvl.level === 1 ? 6 : nextLvl.level === 2 ? 5 : 4;
     setIndex(nextIdx);
-    setTimeLeft(COUNTDOWN_SECONDS);
+    setTimeLeft(nextSec);
     setManualPicks([null, null, null, null]);
     setRoundReport('');
     setPhase('COUNTDOWN');
@@ -142,7 +165,6 @@ export function PindahZonaGame({
     return () => window.clearTimeout(t);
   }, [phase, nextRound]);
 
-  // Camera + Multi-Person PoseLandmarker
   useEffect(() => {
     let active = true;
     let rafId = 0;
@@ -201,7 +223,6 @@ export function PindahZonaGame({
 
               setBodies(mapped);
 
-              // Edge or overlap warnings
               let warn = '';
               if (mapped.some((b) => b.cx < 0.08 || b.cx > 0.92)) {
                 warn = 'Ada pemain terlalu dekat tepi layar!';
@@ -245,20 +266,27 @@ export function PindahZonaGame({
     });
   };
 
+  const handleRenamePlayer = (pIdx: number, value: string) => {
+    setPlayerNames((prev) => {
+      const next = [...prev];
+      next[pIdx] = value;
+      return next;
+    });
+  };
+
   return (
     <div className="min-h-screen bg-[#F4F7FB] flex flex-col justify-between pb-5">
       <GameHud
         title="Benar / Salah Pindah Zona"
-        playerName={playerName || 'Grup Kelas'}
+        playerName={`${playerCount} Pemain`}
         progressLabel={`Soal ${index + 1}/${deck.length}`}
         score={Math.max(...scores.slice(0, playerCount))}
         timer={phase === 'COUNTDOWN' ? timeLeft : null}
-        extraMetric={`${playerCount} Pemain`}
+        extraMetric={`Lv.${levelMeta.level} ${levelMeta.label}`}
         onExit={onExit}
       />
 
-      <main className="w-full max-w-6xl mx-auto px-4 flex-1 flex flex-col gap-4 py-1">
-        {/* Top Controls + Question */}
+      <main className="w-full max-w-6xl mx-auto px-4 flex-1 flex flex-col gap-3.5 py-1">
         <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-600">
@@ -278,9 +306,18 @@ export function PindahZonaGame({
                   {cnt}P
                 </button>
               ))}
+              {students.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setPlayerNames(pickAutoPlayerNames(students, 4, undefined, true))}
+                  className="ml-1 px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  Acak Siswa
+                </button>
+              )}
             </div>
             <div className="text-xs font-semibold text-slate-500">
-              {currentQ.subject} · Pindah ke Kiri (SALAH) atau Kanan (BENAR)
+              {currentQ.subject} · {currentQ.grade} · Level {levelMeta.level} (+{levelMeta.basePoints} poin)
             </div>
           </div>
           <h2 className="font-display text-lg sm:text-2xl font-bold text-[#16233B] text-center">
@@ -288,8 +325,7 @@ export function PindahZonaGame({
           </h2>
         </section>
 
-        {/* Split Camera Zone Arena */}
-        <section className="relative flex-1 min-h-[340px] sm:min-h-[400px] rounded-2xl overflow-hidden border border-slate-300 bg-[#16233B]">
+        <section className="relative flex-1 min-h-[320px] sm:min-h-[370px] rounded-2xl overflow-hidden border border-slate-300 bg-[#16233B]">
           <video
             ref={videoRef}
             autoPlay
@@ -300,7 +336,6 @@ export function PindahZonaGame({
             }`}
           />
 
-          {/* Split Screen Overlay */}
           <div className="absolute inset-0 grid grid-cols-2 pointer-events-none">
             <div className="border-r-2 border-dashed border-white/60 bg-red-600/15 p-3 sm:p-4 flex flex-col justify-between">
               <span className="self-start px-3 py-1.5 rounded-xl bg-red-600/90 text-white font-display font-bold text-sm sm:text-base">
@@ -314,14 +349,13 @@ export function PindahZonaGame({
             </div>
           </div>
 
-          {/* Detected Player Tags above bodies */}
           {bodies.slice(0, playerCount).map((b, i) => (
             <div
               key={b.id}
               className="absolute -translate-x-1/2 -translate-y-1/2 pointer-events-none px-2.5 py-1 rounded-xl bg-[#16233B]/90 border border-white text-white text-xs font-bold whitespace-nowrap"
               style={{ left: `${b.cx * 100}%`, top: `${b.topY * 100}%` }}
             >
-              P{i + 1} · {scores[i]} pts
+              {playerNames[i]?.trim() || `P${i + 1}`} · {scores[i]} pts
             </div>
           ))}
 
@@ -356,16 +390,26 @@ export function PindahZonaGame({
           )}
         </section>
 
-        {/* Per-player score & manual backup controls */}
+        {/* Per-player editable names, score & manual backup controls */}
         <section className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           {Array.from({ length: playerCount }).map((_, i) => (
             <div
               key={i}
               className="bg-white border border-slate-200 rounded-xl p-3 flex flex-col gap-2"
             >
-              <div className="flex items-center justify-between text-xs font-bold text-[#16233B]">
-                <span>Pemain {i + 1}</span>
-                <span className="font-mono-num text-blue-600">{scores[i]} pts</span>
+              <div className="flex items-center justify-between gap-2">
+                <input
+                  type="text"
+                  list="pz-student-roster"
+                  value={playerNames[i]}
+                  onChange={(e) => handleRenamePlayer(i, e.target.value)}
+                  aria-label={`Nama Pemain ${i + 1}`}
+                  placeholder={`Pemain ${i + 1}`}
+                  className="min-w-0 flex-1 px-2 py-1 rounded-md bg-[#F4F7FB] border border-slate-200 text-xs font-bold text-[#16233B]"
+                />
+                <span className="font-mono-num text-xs font-bold text-blue-600 shrink-0">
+                  {scores[i]}
+                </span>
               </div>
               <div className="grid grid-cols-2 gap-1.5">
                 <button
@@ -396,6 +440,13 @@ export function PindahZonaGame({
             </div>
           ))}
         </section>
+        {students.length > 0 && (
+          <datalist id="pz-student-roster">
+            {students.map((st, idx) => (
+              <option key={`${st}-${idx}`} value={st} />
+            ))}
+          </datalist>
+        )}
       </main>
     </div>
   );

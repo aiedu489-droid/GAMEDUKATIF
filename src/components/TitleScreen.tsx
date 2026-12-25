@@ -1,7 +1,7 @@
-import { BookOpen, Camera, MousePointerClick, Play, Users, Volume2, VolumeX } from 'lucide-react';
+import { BookOpen, Camera, MousePointerClick, Play, Sparkles, Users, Volume2, VolumeX } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { GAME_CATALOG, SUBJECT_LIST } from '../data/questionBank';
-import { GameId, GameMeta, SubjectFilter } from '../types/game';
+import { GAME_CATALOG, GRADE_LIST, SUBJECT_LIST } from '../data/questionBank';
+import { GameId, GameMeta, GradeFilter, SubjectFilter } from '../types/game';
 import { soundFX } from '../utils/audio';
 
 interface TitleScreenProps {
@@ -9,11 +9,16 @@ interface TitleScreenProps {
   onSelectGame: (id: GameId) => void;
   selectedSubject: SubjectFilter;
   onSelectSubject: (subject: SubjectFilter) => void;
+  selectedGrade: GradeFilter;
+  onSelectGrade: (grade: GradeFilter) => void;
+  unseenCount: number;
+  seenCount: number;
   playerName: string;
   classNameValue: string;
+  students: string[];
   onChangeProfile: (name: string, className: string) => void;
   onStartGame: () => void;
-  onOpenTeacherMenu: () => void;
+  onOpenTeacherMenu: (initialTab?: 'gemini' | 'soal') => void;
 }
 
 export function TitleScreen({
@@ -21,8 +26,13 @@ export function TitleScreen({
   onSelectGame,
   selectedSubject,
   onSelectSubject,
+  selectedGrade,
+  onSelectGrade,
+  unseenCount,
+  seenCount,
   playerName,
   classNameValue,
+  students,
   onChangeProfile,
   onStartGame,
   onOpenTeacherMenu,
@@ -74,11 +84,11 @@ export function TitleScreen({
       </div>
 
       {/* Minimal Top Action Strip inside Game Shell */}
-      <div className="relative z-10 w-full max-w-7xl mx-auto px-4 sm:px-8 pt-5 flex items-center justify-between gap-4">
+      <div className="relative z-10 w-full max-w-7xl mx-auto px-4 sm:px-8 pt-5 flex flex-wrap items-center justify-between gap-3">
         <div className="text-xs sm:text-sm font-medium text-slate-600">
           <span>Paket Game Edukatif SD · SMP · SMA · Solo & Multiplayer</span>
         </div>
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={handleToggleSound}
@@ -89,23 +99,31 @@ export function TitleScreen({
           </button>
           <button
             type="button"
-            onClick={onOpenTeacherMenu}
+            onClick={() => onOpenTeacherMenu('gemini')}
+            className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl bg-[#16233B] hover:bg-slate-800 text-white font-semibold text-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Sparkles className="w-4 h-4 text-amber-300" />
+            <span>Buat Soal (Gemini)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenTeacherMenu('soal')}
             className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl bg-white/95 border border-slate-200 text-[#16233B] hover:bg-white font-semibold text-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <BookOpen className="w-4 h-4 text-blue-600" />
-            <span>Menu Guru & Bank Soal</span>
+            <span>Menu Guru</span>
           </button>
         </div>
       </div>
 
       {/* Main Title Stage */}
-      <main className="relative z-10 w-full max-w-7xl mx-auto px-4 sm:px-8 py-5 grid grid-cols-1 lg:grid-cols-12 gap-7 items-center">
+      <main className="relative z-10 w-full max-w-7xl mx-auto px-4 sm:px-8 py-4 grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
         {/* Left: Bespoke SVG Lockup + Player Setup + Primary CTA */}
-        <div className="lg:col-span-6 space-y-5">
+        <div className="lg:col-span-6 space-y-4">
           <div>
             <svg
               viewBox="0 0 420 76"
-              className="w-full max-w-[380px] h-auto"
+              className="w-full max-w-[370px] h-auto"
               role="img"
               aria-label="CerdasGerak"
             >
@@ -140,7 +158,7 @@ export function TitleScreen({
           </div>
 
           {/* Active Selected Game Brief */}
-          <div className="bg-white/95 border border-slate-200 rounded-2xl p-5 space-y-4">
+          <div className="bg-white/95 border border-slate-200 rounded-2xl p-5 space-y-3.5">
             <div className="flex items-start justify-between gap-4">
               <div>
                 <div className="text-xs font-medium text-slate-500">
@@ -148,7 +166,7 @@ export function TitleScreen({
                   <span className="mx-1.5" aria-hidden="true">·</span>
                   <span>{activeGame.multiplayerLabel || '1 Pemain'}</span>
                   <span className="mx-1.5" aria-hidden="true">·</span>
-                  <span>{selectedSubject}</span>
+                  <span>{selectedGrade}</span>
                 </div>
                 <h2 className="font-display text-2xl font-bold text-[#16233B] mt-1">
                   {activeGame.title}
@@ -179,8 +197,17 @@ export function TitleScreen({
               ))}
             </ul>
 
+            <div className="text-xs text-slate-600 pt-1 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                <span>{unseenCount} soal baru tersedia</span>
+                <span className="mx-1.5" aria-hidden="true">·</span>
+                <span>{seenCount} sudah dikerjakan</span>
+              </span>
+              <span className="font-semibold text-blue-600">Level naik bertahap (Lv.1 → Lv.3)</span>
+            </div>
+
             {/* Player Name & Class */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
               <div className="sm:col-span-2">
                 <label htmlFor="player-name" className="block text-xs font-semibold text-slate-600 mb-1">
                   Nama Siswa / Panggilan
@@ -188,11 +215,19 @@ export function TitleScreen({
                 <input
                   id="player-name"
                   type="text"
+                  list="title-student-roster"
                   value={playerName}
                   onChange={(e) => onChangeProfile(e.target.value, classNameValue)}
                   placeholder="Contoh: Budi atau Absen 07"
                   className="w-full min-h-[46px] px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-[#16233B] placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white text-sm font-medium"
                 />
+                {students.length > 0 && (
+                  <datalist id="title-student-roster">
+                    {students.map((st, idx) => (
+                      <option key={`${st}-${idx}`} value={st} />
+                    ))}
+                  </datalist>
+                )}
               </div>
               <div>
                 <label htmlFor="player-class" className="block text-xs font-semibold text-slate-600 mb-1">
@@ -220,46 +255,76 @@ export function TitleScreen({
           </div>
         </div>
 
-        {/* Right: Subject Selector + Mode Picker Grid */}
-        <div className="lg:col-span-6 space-y-4">
-          {/* Subject (Mata Pelajaran) Selector */}
-          <div className="bg-white/95 border border-slate-200 rounded-2xl p-4 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="font-display font-bold text-sm text-[#16233B]">
-                Pilih Mata Pelajaran
-              </span>
-              <span className="text-xs text-slate-500">Filter bank soal</span>
+        {/* Right: Jenjang + Mapel Selector + Mode Picker Grid */}
+        <div className="lg:col-span-6 space-y-3.5">
+          {/* Jenjang & Mata Pelajaran Selector */}
+          <div className="bg-white/95 border border-slate-200 rounded-2xl p-4 space-y-3">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-display font-bold text-sm text-[#16233B]">
+                  Pilih Jenjang Pendidikan
+                </span>
+                <span className="text-xs text-slate-500">Filter tingkat soal</span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {GRADE_LIST.map((grade) => {
+                  const active = grade === selectedGrade;
+                  return (
+                    <button
+                      key={grade}
+                      type="button"
+                      onClick={() => onSelectGrade(grade)}
+                      className={`px-2 py-2 min-h-[38px] rounded-xl text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                        active
+                          ? 'bg-[#16233B] text-white'
+                          : 'bg-[#F4F7FB] border border-slate-200 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {grade === 'Semua Jenjang' ? 'Semua' : grade}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {SUBJECT_LIST.map((subj) => {
-                const active = subj === selectedSubject;
-                return (
-                  <button
-                    key={subj}
-                    type="button"
-                    onClick={() => onSelectSubject(subj)}
-                    className={`px-3 py-2 min-h-[38px] rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      active
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-[#F4F7FB] border border-slate-200 text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    {subj}
-                  </button>
-                );
-              })}
+
+            <div className="space-y-1.5 pt-2 border-t border-slate-100">
+              <div className="flex items-center justify-between">
+                <span className="font-display font-bold text-sm text-[#16233B]">
+                  Pilih Mata Pelajaran
+                </span>
+                <span className="text-xs text-slate-500">Filter bank soal</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {SUBJECT_LIST.map((subj) => {
+                  const active = subj === selectedSubject;
+                  return (
+                    <button
+                      key={subj}
+                      type="button"
+                      onClick={() => onSelectSubject(subj)}
+                      className={`px-3 py-1.5 min-h-[36px] rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        active
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-[#F4F7FB] border border-slate-200 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {subj}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
-          <div className="bg-white/90 border border-slate-200 rounded-2xl p-4 sm:p-5">
-            <div className="flex items-center justify-between mb-3">
+          <div className="bg-white/90 border border-slate-200 rounded-2xl p-4">
+            <div className="flex items-center justify-between mb-2.5">
               <h3 className="font-display font-bold text-base text-[#16233B]">
                 Pilih Mode Permainan ({GAME_CATALOG.length} Mode)
               </h3>
               <span className="text-xs text-slate-500">Solo & Multiplayer</span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[380px] overflow-y-auto pr-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[340px] overflow-y-auto pr-1">
               {GAME_CATALOG.map((game) => {
                 const isSelected = game.id === selectedGameId;
                 return (
@@ -267,7 +332,7 @@ export function TitleScreen({
                     key={game.id}
                     type="button"
                     onClick={() => onSelectGame(game.id)}
-                    className={`text-left p-3.5 min-h-[76px] rounded-xl border transition-all cursor-pointer flex flex-col justify-between ${
+                    className={`text-left p-3.5 min-h-[72px] rounded-xl border transition-all cursor-pointer flex flex-col justify-between ${
                       isSelected
                         ? 'bg-[#16233B] border-[#16233B] text-white'
                         : 'bg-white border-slate-200 text-[#16233B] hover:border-blue-400 hover:bg-blue-50/40'
@@ -289,7 +354,7 @@ export function TitleScreen({
                         {game.multiplayerLabel || (game.usesCamera ? 'Kamera' : 'Sentuh')}
                       </span>
                     </div>
-                    <div className="font-display font-bold text-sm sm:text-base mt-1.5 leading-snug">
+                    <div className="font-display font-bold text-sm sm:text-base mt-1 leading-snug">
                       {game.title}
                     </div>
                   </button>

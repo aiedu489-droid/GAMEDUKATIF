@@ -1,36 +1,43 @@
 import { Camera, CheckCircle2, Compass, RotateCcw, XCircle } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { buildProgressiveDeck, getLevelForIndex } from '../../data/questionBank';
 import { GameResult, TrueFalseQuestion } from '../../types/game';
 import { soundFX } from '../../utils/audio';
 import { getFaceLandmarker } from '../../utils/mediapipe';
-import { shuffleArray } from '../../utils/storage';
 import { GameHud } from '../GameHud';
 
 interface MiringKepalaGameProps {
   playerName: string;
   questions: TrueFalseQuestion[];
+  seenIds: Set<string>;
+  onQuestionsSeen: (ids: string[]) => void;
   onFinish: (result: GameResult) => void;
   onExit: () => void;
 }
 
 const TOTAL_ROUNDS = 10;
-const QUESTION_SECONDS = 15;
 const TILT_THRESHOLD_DEG = 15;
 const HOLD_MS = 1000;
 
 export function MiringKepalaGame({
   playerName,
   questions,
+  seenIds,
+  onQuestionsSeen,
   onFinish,
   onExit,
 }: MiringKepalaGameProps) {
-  const [deck] = useState<TrueFalseQuestion[]>(() => shuffleArray(questions).slice(0, TOTAL_ROUNDS));
+  const [deck] = useState<TrueFalseQuestion[]>(() =>
+    buildProgressiveDeck(questions, seenIds, TOTAL_ROUNDS)
+  );
   const [index, setIndex] = useState(0);
+  const levelMeta = getLevelForIndex(index, deck.length);
+
   const [score, setScore] = useState(0);
   const [correctCount, setCorrectCount] = useState(0);
-  const [timeLeft, setTimeLeft] = useState(QUESTION_SECONDS);
+  const [timeLeft, setTimeLeft] = useState(levelMeta.seconds);
   const [phase, setPhase] = useState<'ANSWERING' | 'FEEDBACK' | 'WAIT_UPRIGHT'>('ANSWERING');
-  const [lastOutcome, setLastOutcome] = useState<{ correct: boolean; picked: boolean | null } | null>(null);
+  const [lastOutcome, setLastOutcome] = useState<{ correct: boolean; picked: boolean | null; pts: number } | null>(null);
 
   const [camStatus, setCamStatus] = useState<'loading' | 'ready' | 'fallback'>('loading');
   const [camMessage, setCamMessage] = useState('Menyiapkan kamera dan pelacak wajah...');
@@ -67,12 +74,14 @@ export function MiringKepalaGame({
         score: scoreRef.current,
         correctCount: correctRef.current,
         totalCount: deck.length,
-        summaryNote: 'Mantap! Semua soal Miring Kepala selesai.',
+        questionTypeForRefresh: 'trueFalse',
+        summaryNote: 'Mantap! Semua soal Miring Kepala selesai dengan level bertahap.',
       });
       return;
     }
+    const nextLvl = getLevelForIndex(nextIdx, deck.length);
     setIndex(nextIdx);
-    setTimeLeft(QUESTION_SECONDS);
+    setTimeLeft(nextLvl.seconds);
     setLastOutcome(null);
     setHoldDir(null);
     setHoldProgress(0);
@@ -84,21 +93,24 @@ export function MiringKepalaGame({
     (picked: boolean | null) => {
       if (phaseRef.current !== 'ANSWERING') return;
       const q = deck[indexRef.current];
+      const lvl = getLevelForIndex(indexRef.current, deck.length);
+      onQuestionsSeen([q.id]);
       const isCorrect = picked !== null && picked === q.answer;
+      const gained = isCorrect ? lvl.basePoints : 0;
       if (isCorrect) {
         soundFX.playCorrect();
-        setScore((s) => s + 10);
+        setScore((s) => s + gained);
         setCorrectCount((c) => c + 1);
       } else {
         soundFX.playWrong();
       }
-      setLastOutcome({ correct: isCorrect, picked });
+      setLastOutcome({ correct: isCorrect, picked, pts: gained });
       setHoldDir(null);
       setHoldProgress(0);
       holdTargetRef.current = null;
       setPhase('FEEDBACK');
     },
-    [deck]
+    [deck, onQuestionsSeen]
   );
 
   useEffect(() => {
@@ -110,7 +122,7 @@ export function MiringKepalaGame({
           submitAnswer(null);
           return 0;
         }
-        if (prev <= 6) soundFX.playTick();
+        if (prev <= 5) soundFX.playTick();
         return prev - 1;
       });
     }, 1000);
@@ -170,10 +182,8 @@ export function MiringKepalaGame({
               const res = landmarker.detectForVideo(video, performance.now());
               const lm = res.faceLandmarks?.[0];
               if (lm && lm.length > 263) {
-                // Eye outer corners: 33 (viewer's left in raw) and 263 (viewer's right in raw)
                 const leftEye = lm[33];
                 const rightEye = lm[263];
-                // Mirror-corrected angle: positive => tilted to user's right on mirrored screen
                 const dx = rightEye.x - leftEye.x;
                 const dy = rightEye.y - leftEye.y;
                 const deg = -Math.atan2(dy, dx) * (180 / Math.PI);
@@ -245,14 +255,14 @@ export function MiringKepalaGame({
         progressLabel={`Soal ${index + 1}/${deck.length}`}
         score={score}
         timer={phase === 'ANSWERING' ? timeLeft : null}
-        extraMetric={currentQuestion?.subject}
+        extraMetric={`Lv.${levelMeta.level} ${levelMeta.label}`}
         onExit={onExit}
       />
 
       <main className="w-full max-w-5xl mx-auto px-4 flex-1 flex flex-col justify-center gap-5 py-2">
         <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-7 text-center space-y-2">
           <div className="text-xs font-semibold text-slate-500">
-            Pernyataan {index + 1} · {currentQuestion.subject}
+            Pernyataan {index + 1} · {currentQuestion.subject} · {currentQuestion.grade} · Level {levelMeta.level} (+{levelMeta.basePoints} poin)
           </div>
           <h2 className="font-display text-xl sm:text-2xl md:text-3xl font-bold text-[#16233B] leading-snug max-w-3xl mx-auto">
             {currentQuestion.statement}
@@ -278,7 +288,6 @@ export function MiringKepalaGame({
               </div>
             )}
 
-            {/* Tilt Indicator Bar */}
             {camStatus === 'ready' && (
               <div className="absolute bottom-3 left-3 right-3 bg-[#16233B]/85 rounded-xl p-3 text-white space-y-2">
                 <div className="flex items-center justify-between text-xs font-semibold">
@@ -343,7 +352,7 @@ export function MiringKepalaGame({
                     {lastOutcome.picked === null
                       ? 'Waktu Habis!'
                       : lastOutcome.correct
-                      ? 'Jawaban Benar! +10'
+                      ? `Jawaban Benar! +${lastOutcome.pts}`
                       : 'Kurang Tepat'}
                   </h3>
                 </div>

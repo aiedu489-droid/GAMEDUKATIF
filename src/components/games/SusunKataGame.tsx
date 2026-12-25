@@ -1,5 +1,6 @@
 import { Lightbulb, RotateCcw } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
+import { buildProgressiveDeck, getLevelForIndex } from '../../data/questionBank';
 import { GameResult, WordScrambleItem } from '../../types/game';
 import { soundFX } from '../../utils/audio';
 import { shuffleArray } from '../../utils/storage';
@@ -8,6 +9,8 @@ import { GameHud } from '../GameHud';
 interface SusunKataGameProps {
   playerName: string;
   items: WordScrambleItem[];
+  seenIds: Set<string>;
+  onQuestionsSeen: (ids: string[]) => void;
   onFinish: (result: GameResult) => void;
   onExit: () => void;
 }
@@ -22,11 +25,16 @@ const TOTAL_ROUNDS = 10;
 export function SusunKataGame({
   playerName,
   items,
+  seenIds,
+  onQuestionsSeen,
   onFinish,
   onExit,
 }: SusunKataGameProps) {
-  const [deck] = useState<WordScrambleItem[]>(() => shuffleArray(items).slice(0, TOTAL_ROUNDS));
+  const [deck] = useState<WordScrambleItem[]>(() =>
+    buildProgressiveDeck(items, seenIds, TOTAL_ROUNDS)
+  );
   const [idx, setIdx] = useState(0);
+  const levelMeta = getLevelForIndex(idx, deck.length);
   const [score, setScore] = useState(0);
   const [correctCount, setCorrectCount] = useState(0);
   const [tiles, setTiles] = useState<Tile[]>([]);
@@ -56,8 +64,9 @@ export function SusunKataGame({
       const attempt = nextPicked.map((t) => t.char).join('');
       if (attempt === current.word.toUpperCase()) {
         soundFX.playCorrect();
+        onQuestionsSeen([current.id]);
         setStatus('correct');
-        const nextScore = score + 10;
+        const nextScore = score + levelMeta.basePoints;
         const nextCorrect = correctCount + 1;
         setScore(nextScore);
         setCorrectCount(nextCorrect);
@@ -71,6 +80,7 @@ export function SusunKataGame({
               correctCount: nextCorrect,
               totalCount: deck.length,
               summaryNote: 'Luar biasa! Semua kata berhasil disusun dengan benar.',
+              questionTypeForRefresh: 'wordScramble',
             });
           } else {
             setIdx(nextIdx);
@@ -84,7 +94,7 @@ export function SusunKataGame({
         }, 700);
       }
     },
-    [correctCount, current.word, deck.length, idx, onFinish, score]
+    [correctCount, current.id, current.word, deck.length, idx, levelMeta.basePoints, onFinish, onQuestionsSeen, score]
   );
 
   const handlePickTile = (tile: Tile) => {
@@ -123,7 +133,7 @@ export function SusunKataGame({
         playerName={playerName}
         progressLabel={`Kata ${idx + 1}/${deck.length}`}
         score={score}
-        extraMetric={current.subject}
+        extraMetric={`Lv.${levelMeta.level} ${levelMeta.label}`}
         onExit={onExit}
       />
 

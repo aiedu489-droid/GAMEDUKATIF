@@ -21,6 +21,12 @@ export type SubjectFilter =
   | 'IPS & Sejarah'
   | 'PPKn';
 
+export type GradeFilter = 'Semua Jenjang' | 'SD' | 'SMP' | 'SMA';
+
+export type DifficultyLevel = 'Mudah' | 'Sedang' | 'Sulit';
+
+export type QuestionSource = 'default' | 'gemini' | 'upload' | 'manual';
+
 export interface GameMeta {
   id: GameId;
   number: number;
@@ -28,7 +34,7 @@ export interface GameMeta {
   shortDesc: string;
   usesCamera: boolean;
   multiplayerLabel?: string;
-  difficulty: 'Mudah' | 'Sedang' | 'Sulit';
+  difficulty: DifficultyLevel;
   controlHint: string;
   instructions: string[];
 }
@@ -40,6 +46,8 @@ export interface TrueFalseQuestion {
   explanation: string;
   subject: string;
   grade: string;
+  difficulty?: DifficultyLevel;
+  source?: QuestionSource;
 }
 
 export interface MultipleChoiceQuestion {
@@ -50,6 +58,8 @@ export interface MultipleChoiceQuestion {
   explanation: string;
   subject: string;
   grade: string;
+  difficulty?: DifficultyLevel;
+  source?: QuestionSource;
 }
 
 export interface MatchPair {
@@ -57,6 +67,9 @@ export interface MatchPair {
   prompt: string;
   match: string;
   subject: string;
+  grade?: string;
+  difficulty?: DifficultyLevel;
+  source?: QuestionSource;
 }
 
 export interface SortItem {
@@ -70,8 +83,10 @@ export interface SortDeck {
   id: string;
   title: string;
   subject: string;
+  grade?: string;
   categories: [string, string, string];
   items: SortItem[];
+  source?: QuestionSource;
 }
 
 export interface WordScrambleItem {
@@ -80,6 +95,9 @@ export interface WordScrambleItem {
   clue: string;
   emoji: string;
   subject: string;
+  grade?: string;
+  difficulty?: DifficultyLevel;
+  source?: QuestionSource;
 }
 
 export interface TraceItem {
@@ -98,6 +116,12 @@ export interface QuestionBank {
   traceItems: TraceItem[];
 }
 
+export interface CacheMetadata {
+  lastUpdated: string | null;
+  uploadedCount: number;
+  geminiCount: number;
+}
+
 export interface ScoreRecord {
   id: string;
   date: string;
@@ -106,6 +130,7 @@ export interface ScoreRecord {
   gameId: GameId;
   gameName: string;
   subject?: string;
+  grade?: string;
   score: number;
   correctCount: number;
   totalCount: number;
@@ -116,4 +141,5 @@ export interface GameResult {
   correctCount: number;
   totalCount: number;
   summaryNote?: string;
+  questionTypeForRefresh?: 'trueFalse' | 'multipleChoice' | 'matchPairs' | 'wordScramble';
 }

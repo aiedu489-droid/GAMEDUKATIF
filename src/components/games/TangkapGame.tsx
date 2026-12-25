@@ -1,5 +1,6 @@
 import { Camera, Heart } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { buildProgressiveDeck, getLevelForIndex } from '../../data/questionBank';
 import { GameResult, MultipleChoiceQuestion } from '../../types/game';
 import { soundFX } from '../../utils/audio';
 import { getHandLandmarker } from '../../utils/mediapipe';
@@ -9,6 +10,8 @@ import { GameHud } from '../GameHud';
 interface TangkapGameProps {
   playerName: string;
   questions: MultipleChoiceQuestion[];
+  seenIds: Set<string>;
+  onQuestionsSeen: (ids: string[]) => void;
   onFinish: (result: GameResult) => void;
   onExit: () => void;
 }
@@ -34,9 +37,16 @@ interface Particle {
 
 const TOTAL_ROUNDS = 10;
 
-export function TangkapGame({ playerName, questions, onFinish, onExit }: TangkapGameProps) {
+export function TangkapGame({
+  playerName,
+  questions,
+  seenIds,
+  onQuestionsSeen,
+  onFinish,
+  onExit,
+}: TangkapGameProps) {
   const [deck] = useState<MultipleChoiceQuestion[]>(() =>
-    shuffleArray(questions).slice(0, TOTAL_ROUNDS)
+    buildProgressiveDeck(questions, seenIds, TOTAL_ROUNDS)
   );
   const [roundIdx, setRoundIdx] = useState(0);
   const [score, setScore] = useState(0);
@@ -90,7 +100,6 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
               const res = handLandmarker.detectForVideo(v, performance.now());
               const tip = res.landmarks?.[0]?.[8];
               if (tip) {
-                // Mirror x for natural movement
                 catcherRef.current.x = Math.max(0.08, Math.min(0.92, 1 - tip.x));
                 catcherRef.current.y = Math.max(0.25, Math.min(0.92, tip.y));
               }
@@ -117,7 +126,6 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
     };
   }, []);
 
-  // Main 60fps Canvas Loop
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -141,7 +149,7 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
         { text: distractors[0], isCorrect: false },
         { text: distractors[1], isCorrect: false },
       ]);
-      const baseSpeed = 95 + rIdx * 13;
+      const baseSpeed = 95 + rIdx * 16;
       const lanes = [0.22, 0.5, 0.78];
       bubbles = chosen.map((item, idx) => ({
         text: item.text,
@@ -177,6 +185,7 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
         score: scoreRef.current,
         correctCount: correctRef.current,
         totalCount: deck.length,
+        questionTypeForRefresh: 'multipleChoice',
         summaryNote:
           livesRef.current <= 0
             ? 'Nyawa habis! Terus berlatih menangkap jawaban dengan tepat.'
@@ -209,7 +218,6 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
         shakeMag *= 0.85;
       }
 
-      // Draw background (mirrored video if active, or crisp chalkboard arena)
       const v = videoRef.current;
       if (camActive && v && v.readyState >= 2) {
         ctx.save();
@@ -240,17 +248,19 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
           const bx = b.x * w;
           const by = b.y * h;
 
-          // Collision with catcher fingertip
           const dx = Math.abs(cx - bx);
           const dy = Math.abs(cy - by);
           if (dx < b.radiusX + 20 && dy < b.radiusY + 20) {
+            const currentQ = deck[roundRef.current];
+            const lvl = getLevelForIndex(roundRef.current, deck.length);
             if (b.isCorrect) {
               soundFX.playCorrect();
-              scoreRef.current += 10;
+              onQuestionsSeen([currentQ.id]);
+              scoreRef.current += lvl.basePoints;
               correctRef.current += 1;
               setScore(scoreRef.current);
               setCorrectCount(correctRef.current);
-              setFeedbackBanner(`Tepat! "${b.text}" (+10 poin)`);
+              setFeedbackBanner(`Tepat! "${b.text}" (+${lvl.basePoints} poin)`);
               emitBurst(bx, by, '#10B981');
               hitstopUntil = now + 50;
               roundResolved = true;
@@ -270,7 +280,6 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
           }
 
           if (b.y > 1.08) {
-            // Missed correct answer resets bubble to top so player isn't stuck
             if (b.isCorrect) {
               b.y = -0.1;
             } else {
@@ -291,7 +300,6 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
         }
       }
 
-      // Draw falling bubbles
       ctx.font = '700 14px "Plus Jakarta Sans", sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -315,7 +323,6 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
         ctx.fillText(displayLabel, bx, by);
       }
 
-      // Draw catcher fingertip ring
       ctx.beginPath();
       ctx.arc(cx, cy, 24, 0, Math.PI * 2);
       ctx.fillStyle = 'rgba(245, 158, 11, 0.28)';
@@ -329,7 +336,6 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
       ctx.fillStyle = '#FFFFFF';
       ctx.fill();
 
-      // Draw particles
       for (let i = particles.length - 1; i >= 0; i--) {
         const p = particles[i];
         p.x += p.vx * dt;
@@ -353,7 +359,7 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [camActive, deck, onFinish]);
+  }, [camActive, deck, onFinish, onQuestionsSeen]);
 
   const updatePointer = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
@@ -364,6 +370,7 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
   };
 
   const currentQuestion = deck[roundIdx];
+  const levelMeta = getLevelForIndex(roundIdx, deck.length);
 
   return (
     <div className="min-h-screen bg-[#F4F7FB] flex flex-col justify-between pb-5">
@@ -372,7 +379,7 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
         playerName={playerName}
         progressLabel={`Soal ${roundIdx + 1}/${deck.length}`}
         score={score}
-        extraMetric={`Nyawa: ${lives}/3`}
+        extraMetric={`Lv.${levelMeta.level} ${levelMeta.label} · Nyawa ${lives}/3`}
         onExit={onExit}
       />
 
@@ -380,7 +387,7 @@ export function TangkapGame({ playerName, questions, onFinish, onExit }: Tangkap
         <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1 flex-1 min-w-[240px]">
             <div className="text-xs font-semibold text-slate-500">
-              {currentQuestion?.subject} · {camActive ? 'Kamera Telunjuk Aktif' : 'Geser Pointer / Sentuh Layar'}
+              {currentQuestion?.subject} · {currentQuestion?.grade} · {camActive ? 'Kamera Telunjuk Aktif' : 'Geser Pointer / Sentuh Layar'}
             </div>
             <h2 className="font-display text-lg sm:text-xl font-bold text-[#16233B]">
               {currentQuestion?.question}

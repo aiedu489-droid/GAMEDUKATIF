@@ -1,14 +1,16 @@
 import { RotateCw } from 'lucide-react';
 import { useState } from 'react';
+import { buildProgressiveDeck, getLevelForIndex } from '../../data/questionBank';
 import { GameResult, MultipleChoiceQuestion } from '../../types/game';
 import { soundFX } from '../../utils/audio';
-import { shuffleArray } from '../../utils/storage';
 import { GameHud } from '../GameHud';
 
 interface RodaPutarGameProps {
   playerName: string;
   students: string[];
   questions: MultipleChoiceQuestion[];
+  seenIds: Set<string>;
+  onQuestionsSeen: (ids: string[]) => void;
   onFinish: (result: GameResult) => void;
   onExit: () => void;
 }
@@ -19,6 +21,8 @@ export function RodaPutarGame({
   playerName,
   students,
   questions,
+  seenIds,
+  onQuestionsSeen,
   onFinish,
   onExit,
 }: RodaPutarGameProps) {
@@ -26,7 +30,9 @@ export function RodaPutarGame({
   const [remainingSlices, setRemainingSlices] = useState<string[]>(() =>
     Array.from({ length: 8 }, (_, i) => `Soal ${i + 1}`)
   );
-  const [questionDeck] = useState<MultipleChoiceQuestion[]>(() => shuffleArray(questions));
+  const [questionDeck] = useState<MultipleChoiceQuestion[]>(() =>
+    buildProgressiveDeck(questions, seenIds, Math.max(10, questions.length))
+  );
   const [qCursor, setQCursor] = useState(0);
 
   const [rotation, setRotation] = useState(0);
@@ -38,6 +44,7 @@ export function RodaPutarGame({
   const [roundsDone, setRoundsDone] = useState(0);
 
   const totalPlanned = wheelMode === 'nomor' ? 8 : Math.min(8, students.length);
+  const levelMeta = getLevelForIndex(roundsDone, totalPlanned);
 
   const switchMode = (mode: 'nomor' | 'siswa') => {
     if (spinning || activeSlice) return;
@@ -79,10 +86,11 @@ export function RodaPutarGame({
   const handleAnswer = (optIdx: number) => {
     if (pickedChoice !== null) return;
     setPickedChoice(optIdx);
+    onQuestionsSeen([currentQuestion.id]);
     const isCorrect = optIdx === currentQuestion.correctIndex;
     if (isCorrect) {
       soundFX.playCorrect();
-      setScore((s) => s + 10);
+      setScore((s) => s + levelMeta.basePoints);
       setCorrectCount((c) => c + 1);
     } else {
       soundFX.playWrong();
@@ -105,6 +113,7 @@ export function RodaPutarGame({
         correctCount,
         totalCount: nextRounds,
         summaryNote: 'Semua potongan Roda Putar telah terpilih tanpa pengulangan!',
+        questionTypeForRefresh: 'multipleChoice',
       });
     }
   };
@@ -133,7 +142,7 @@ export function RodaPutarGame({
         playerName={playerName}
         progressLabel={`Putaran ${roundsDone}/${totalPlanned}`}
         score={score}
-        extraMetric={`Sisa ${remainingSlices.length}`}
+        extraMetric={`Lv.${levelMeta.level} ${levelMeta.label}`}
         onExit={onExit}
       />
 

@@ -1,8 +1,12 @@
+import 'dotenv/config';
 import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { GoogleGenAI } from '@google/genai';
 import { WebSocketServer, type WebSocket } from 'ws';
+
+type DifficultyLevel = 'Mudah' | 'Sedang' | 'Sulit';
 
 interface ServerQuestion {
   id: string;
@@ -11,6 +15,8 @@ interface ServerQuestion {
   correctIndex: number;
   explanation: string;
   subject: string;
+  grade?: string;
+  difficulty?: DifficultyLevel;
 }
 
 interface RoomPlayer {
@@ -31,12 +37,15 @@ interface RoomState {
   code: string;
   hostId: string;
   subject: string;
+  grade: string;
   phase: RoomPhase;
   players: Map<string, RoomPlayer>;
   questions: ServerQuestion[];
   questionIndex: number;
   questionStartedAt: number;
   roundSeconds: number;
+  levelNumber: number;
+  levelLabel: DifficultyLevel;
   timerHandle: ReturnType<typeof setTimeout> | null;
   createdAt: number;
 }
@@ -51,8 +60,30 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 
+const geminiClient = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
 const rooms = new Map<string, RoomState>();
 const clients = new Map<WebSocket, ClientSocketMeta>();
+
+function getLevelMeta(index: number, total: number): {
+  levelNumber: number;
+  levelLabel: DifficultyLevel;
+  roundSeconds: number;
+  basePoints: number;
+} {
+  const safeTotal = Math.max(1, total);
+  const ratio = index / safeTotal;
+  if (ratio < 0.34) {
+    return { levelNumber: 1, levelLabel: 'Mudah', roundSeconds: 15, basePoints: 10 };
+  }
+  if (ratio < 0.72) {
+    return { levelNumber: 2, levelLabel: 'Sedang', roundSeconds: 12, basePoints: 15 };
+  }
+  return { levelNumber: 3, levelLabel: 'Sulit', roundSeconds: 9, basePoints: 20 };
+}
 
 function generateRoomCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -85,6 +116,8 @@ function serializeRoomForClient(room: RoomState) {
         question: q.question,
         options: q.options,
         subject: q.subject,
+        grade: q.grade,
+        difficulty: q.difficulty || room.levelLabel,
         ...(room.phase === 'REVEAL' || room.phase === 'FINISHED'
           ? { correctIndex: q.correctIndex, explanation: q.explanation }
           : {}),
@@ -95,10 +128,13 @@ function serializeRoomForClient(room: RoomState) {
     code: room.code,
     hostId: room.hostId,
     subject: room.subject,
+    grade: room.grade,
     phase: room.phase,
     questionIndex: room.questionIndex,
     totalQuestions: room.questions.length,
     roundSeconds: room.roundSeconds,
+    levelNumber: room.levelNumber,
+    levelLabel: room.levelLabel,
     questionStartedAt: room.questionStartedAt,
     serverNow: Date.now(),
     currentQuestion: sanitizedQuestion,
@@ -144,8 +180,12 @@ function startQuestionAt(room: RoomState, index: number) {
     broadcastRoom(room);
     return;
   }
+  const lvl = getLevelMeta(index, room.questions.length);
   room.questionIndex = index;
   room.phase = 'QUESTION';
+  room.levelNumber = lvl.levelNumber;
+  room.levelLabel = lvl.levelLabel;
+  room.roundSeconds = lvl.roundSeconds;
   room.questionStartedAt = Date.now();
   for (const player of room.players.values()) {
     player.answeredCurrent = false;
@@ -158,6 +198,211 @@ function startQuestionAt(room: RoomState, index: number) {
   }, room.roundSeconds * 1000);
 
   broadcastRoom(room);
+}
+
+function extractGeminiErrorMessage(err: unknown): { status: number; message: string } {
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  if (lower.includes('api_key_invalid') || lower.includes('permission_denied') || lower.includes('403') || lower.includes('api key')) {
+    return {
+      status: 403,
+      message: 'Kunci API Gemini tidak valid atau belum aktif. Silakan periksa di panel Settings > Secrets.',
+    };
+  }
+  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+    return {
+      status: 429,
+      message: 'Kuota Gemini sedang penuh. Tunggu sebentar lalu coba lagi.',
+    };
+  }
+  if (lower.includes('not_found') || lower.includes('404')) {
+    return {
+      status: 404,
+      message: 'Model Gemini tidak ditemukan. Silakan coba beberapa saat lagi.',
+    };
+  }
+  return {
+    status: 500,
+    message: `Gagal membuat soal dengan Gemini: ${msg.slice(0, 180)}`,
+  };
+}
+
+function getSchemaForType(questionType: string) {
+  if (questionType === 'trueFalse') {
+    return {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          statement: { type: 'string', description: 'Pernyataan Benar/Salah yang jelas dalam Bahasa Indonesia.' },
+          answer: { type: 'boolean', description: 'true jika benar, false jika salah.' },
+          explanation: { type: 'string', description: 'Penjelasan singkat dan edukatif (1-2 kalimat).' },
+          subject: { type: 'string', description: 'Mata pelajaran.' },
+          grade: { type: 'string', description: 'Jenjang: SD, SMP, atau SMA.' },
+          difficulty: { type: 'string', description: 'Salah satu dari: Mudah, Sedang, Sulit.' },
+        },
+        required: ['statement', 'answer', 'explanation', 'subject', 'grade', 'difficulty'],
+      },
+    };
+  }
+  if (questionType === 'matchPairs') {
+    return {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          prompt: { type: 'string', description: 'Pertanyaan atau istilah singkat (maks 5 kata).' },
+          match: { type: 'string', description: 'Jawaban atau pasangan singkat (maks 4 kata).' },
+          subject: { type: 'string', description: 'Mata pelajaran.' },
+          grade: { type: 'string', description: 'Jenjang: SD, SMP, atau SMA.' },
+          difficulty: { type: 'string', description: 'Salah satu dari: Mudah, Sedang, Sulit.' },
+        },
+        required: ['prompt', 'match', 'subject', 'grade', 'difficulty'],
+      },
+    };
+  }
+  if (questionType === 'wordScramble') {
+    return {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          word: { type: 'string', description: 'Satu kata tunggal huruf kapital tanpa spasi, panjang 5-11 huruf.' },
+          clue: { type: 'string', description: 'Petunjuk singkat tentang kata tersebut.' },
+          emoji: { type: 'string', description: 'Satu emoji yang relevan.' },
+          subject: { type: 'string', description: 'Mata pelajaran.' },
+          grade: { type: 'string', description: 'Jenjang: SD, SMP, atau SMA.' },
+          difficulty: { type: 'string', description: 'Salah satu dari: Mudah, Sedang, Sulit.' },
+        },
+        required: ['word', 'clue', 'emoji', 'subject', 'grade', 'difficulty'],
+      },
+    };
+  }
+  // default: multipleChoice
+  return {
+    type: 'array',
+    items: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', description: 'Pertanyaan pilihan ganda yang jelas.' },
+        options: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Tepat 4 pilihan jawaban berbeda (A, B, C, D).',
+        },
+        correctIndex: { type: 'integer', description: 'Indeks jawaban benar (0 sampai 3).' },
+        explanation: { type: 'string', description: 'Penjelasan singkat mengapa jawaban tersebut benar.' },
+        subject: { type: 'string', description: 'Mata pelajaran.' },
+        grade: { type: 'string', description: 'Jenjang: SD, SMP, atau SMA.' },
+        difficulty: { type: 'string', description: 'Salah satu dari: Mudah, Sedang, Sulit.' },
+      },
+      required: ['question', 'options', 'correctIndex', 'explanation', 'subject', 'grade', 'difficulty'],
+    },
+  };
+}
+
+function normalizeDifficulty(val: unknown): DifficultyLevel {
+  const s = String(val || '').toLowerCase();
+  if (s.includes('sulit') || s.includes('hard')) return 'Sulit';
+  if (s.includes('sedang') || s.includes('med')) return 'Sedang';
+  return 'Mudah';
+}
+
+function sanitizeGeneratedItems(
+  rawItems: unknown[],
+  questionType: string,
+  fallbackSubject: string,
+  fallbackGrade: string
+) {
+  const stamp = Date.now();
+  const safeGrade = fallbackGrade === 'Semua Jenjang' ? 'SD / SMP / SMA' : fallbackGrade;
+  const safeSubject = fallbackSubject === 'Semua Mapel' ? 'IPA' : fallbackSubject;
+
+  if (questionType === 'trueFalse') {
+    return rawItems
+      .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object'))
+      .map((it, idx) => {
+        const statement = String(it.statement || '').trim();
+        if (!statement) return null;
+        return {
+          id: `gem-tf-${stamp}-${idx}`,
+          statement,
+          answer: Boolean(it.answer),
+          explanation: String(it.explanation || 'Pembahasan tersedia.').trim(),
+          subject: String(it.subject || safeSubject).trim(),
+          grade: String(it.grade || safeGrade).trim(),
+          difficulty: normalizeDifficulty(it.difficulty),
+          source: 'gemini' as const,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }
+
+  if (questionType === 'matchPairs') {
+    return rawItems
+      .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object'))
+      .map((it, idx) => {
+        const prompt = String(it.prompt || '').trim();
+        const match = String(it.match || '').trim();
+        if (!prompt || !match) return null;
+        return {
+          id: `gem-mp-${stamp}-${idx}`,
+          prompt,
+          match,
+          subject: String(it.subject || safeSubject).trim(),
+          grade: String(it.grade || safeGrade).trim(),
+          difficulty: normalizeDifficulty(it.difficulty),
+          source: 'gemini' as const,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }
+
+  if (questionType === 'wordScramble') {
+    return rawItems
+      .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object'))
+      .map((it, idx) => {
+        const word = String(it.word || '')
+          .toUpperCase()
+          .replace(/[^A-Z]/g, '')
+          .trim();
+        const clue = String(it.clue || '').trim();
+        if (word.length < 3 || word.length > 14 || !clue) return null;
+        return {
+          id: `gem-ws-${stamp}-${idx}`,
+          word,
+          clue,
+          emoji: String(it.emoji || '📘').trim().slice(0, 4),
+          subject: String(it.subject || safeSubject).trim(),
+          grade: String(it.grade || safeGrade).trim(),
+          difficulty: normalizeDifficulty(it.difficulty),
+          source: 'gemini' as const,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }
+
+  return rawItems
+    .filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object'))
+    .map((it, idx) => {
+      const question = String(it.question || '').trim();
+      const rawOpts = Array.isArray(it.options) ? it.options.map((o) => String(o || '').trim()) : [];
+      if (!question || rawOpts.length !== 4 || rawOpts.some((o) => !o)) return null;
+      const correctIdxNum = Number(it.correctIndex);
+      const correctIndex = Number.isInteger(correctIdxNum) && correctIdxNum >= 0 && correctIdxNum <= 3 ? correctIdxNum : 0;
+      return {
+        id: `gem-mc-${stamp}-${idx}`,
+        question,
+        options: [rawOpts[0], rawOpts[1], rawOpts[2], rawOpts[3]] as [string, string, string, string],
+        correctIndex,
+        explanation: String(it.explanation || 'Pembahasan tersedia.').trim(),
+        subject: String(it.subject || safeSubject).trim(),
+        grade: String(it.grade || safeGrade).trim(),
+        difficulty: normalizeDifficulty(it.difficulty),
+        source: 'gemini' as const,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
 }
 
 // Periodic cleanup of rooms older than 3 hours
@@ -173,10 +418,137 @@ setInterval(() => {
 
 async function startServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, activeRooms: rooms.size });
+    res.json({ ok: true, activeRooms: rooms.size, geminiReady: Boolean(process.env.GEMINI_API_KEY) });
+  });
+
+  app.post('/api/gemini/generate-questions', async (req, res) => {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY belum dikonfigurasi di server. Atur melalui panel Settings > Secrets.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const allowedTypes = ['trueFalse', 'multipleChoice', 'matchPairs', 'wordScramble'];
+    const questionType = allowedTypes.includes(String(body.questionType))
+      ? String(body.questionType)
+      : 'multipleChoice';
+
+    const subject = String(body.subject || 'Semua Mapel').trim().slice(0, 60);
+    const grade = String(body.grade || 'Semua Jenjang').trim().slice(0, 30);
+    const difficulty = String(body.difficulty || 'Berjenjang').trim().slice(0, 20);
+    const topic = String(body.topic || '').trim().slice(0, 120);
+    const count = Math.max(2, Math.min(15, Number(body.count) || 6));
+    const sourceText = String(body.sourceText || '').trim().slice(0, 12000);
+
+    const excludeList = Array.isArray(body.excludeStatements)
+      ? body.excludeStatements
+          .map((s) => String(s || '').trim().slice(0, 140))
+          .filter(Boolean)
+          .slice(0, 30)
+      : [];
+
+    const typeDescMap: Record<string, string> = {
+      trueFalse: 'soal Benar atau Salah (seimbang antara pernyataan benar dan salah)',
+      multipleChoice: 'soal Pilihan Ganda A–D dengan tepat 4 opsi dan hanya 1 jawaban benar',
+      matchPairs: 'pasangan kartu soal dan jawaban singkat untuk permainan memori',
+      wordScramble: 'kata istilah tunggal (5-11 huruf kapital tanpa spasi) beserta petunjuk dan emoji untuk permainan susun kata',
+    };
+
+    const difficultyInstruction =
+      difficulty === 'Berjenjang'
+        ? 'Urutkan tingkat kesulitan secara bertahap: sepertiga awal Mudah, sepertiga tengah Sedang, sepertiga akhir Sulit.'
+        : `Semua soal harus berada pada tingkat kesulitan ${difficulty}.`;
+
+    const promptLines = [
+      `Buatkan tepat ${count} ${typeDescMap[questionType]} berbahasa Indonesia.`,
+      `Mata pelajaran: ${subject === 'Semua Mapel' ? 'campuran (IPA, Matematika, Bahasa Indonesia, Bahasa Inggris, IPS & Sejarah, PPKn)' : subject}.`,
+      `Jenjang siswa: ${grade === 'Semua Jenjang' ? 'SD, SMP, atau SMA secara bervariasi' : grade}.`,
+      difficultyInstruction,
+      topic ? `Fokus materi/topik: ${topic}.` : 'Pilih materi penting sesuai kurikulum Indonesia.',
+      sourceText ? `Gunakan materi sumber berikut sebagai dasar pembuatan soal:\n"""\n${sourceText}\n"""` : '',
+      excludeList.length > 0
+        ? `JANGAN ulangi atau memparafrase soal yang sudah pernah dikerjakan berikut ini:\n${excludeList.map((s, i) => `${i + 1}. ${s}`).join('\n')}`
+        : '',
+      'Pastikan kunci jawaban 100% akurat secara ilmiah dan edukatif, dengan penjelasan singkat yang mudah dipahami siswa.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const schema = getSchemaForType(questionType);
+
+    const fileData =
+      body.fileData && typeof body.fileData === 'object'
+        ? (body.fileData as { mimeType?: string; base64?: string })
+        : null;
+
+    const allowedMimePrefixes = ['image/', 'application/pdf'];
+    const hasValidFile =
+      Boolean(fileData?.base64 && fileData?.mimeType) &&
+      allowedMimePrefixes.some((p) => String(fileData!.mimeType).startsWith(p));
+
+    const inputPayload = hasValidFile
+      ? [
+          {
+            type: fileData!.mimeType!.startsWith('image/') ? ('image' as const) : ('document' as const),
+            mime_type: String(fileData!.mimeType),
+            data: String(fileData!.base64),
+          },
+          {
+            type: 'text' as const,
+            text: `${promptLines}\n\nPelajari file/gambar yang dilampirkan di atas untuk membuat soal yang relevan.`,
+          },
+        ]
+      : promptLines;
+
+    try {
+      const interaction = await geminiClient.interactions.create({
+        model: 'gemini-helium',
+        input: inputPayload,
+        system_instruction:
+          'Anda adalah guru ahli pembuat soal kurikulum Indonesia (SD/SMP/SMA). Selalu hasilkan JSON valid sesuai skema tanpa teks tambahan di luar JSON.',
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema,
+        },
+        store: false,
+      });
+
+      const rawText = interaction.output_text?.trim() || '[]';
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        const start = rawText.indexOf('[');
+        const end = rawText.lastIndexOf(']');
+        if (start >= 0 && end > start) {
+          parsed = JSON.parse(rawText.slice(start, end + 1));
+        } else {
+          throw new Error('Respons Gemini tidak berformat JSON yang valid.');
+        }
+      }
+
+      if (!Array.isArray(parsed)) {
+        throw new Error('Respons Gemini harus berupa daftar soal (array).');
+      }
+
+      const items = sanitizeGeneratedItems(parsed, questionType, subject, grade);
+      if (items.length === 0) {
+        res.status(502).json({ error: 'Gemini tidak menghasilkan soal yang lengkap. Coba ubah topik atau ulangi.' });
+        return;
+      }
+
+      res.json({ questionType, items });
+    } catch (err) {
+      const info = extractGeminiErrorMessage(err);
+      res.status(info.status).json({ error: info.message });
+    }
   });
 
   if (process.env.NODE_ENV === 'production') {
@@ -217,6 +589,7 @@ async function startServer() {
         const playerName = String(msg.playerName || 'Host').trim().slice(0, 40) || 'Host';
         const className = String(msg.className || '').trim().slice(0, 20);
         const subject = String(msg.subject || 'Semua Mapel').trim().slice(0, 40);
+        const grade = String(msg.grade || 'Semua Jenjang').trim().slice(0, 25);
         const rawQuestions = Array.isArray(msg.questions) ? msg.questions : [];
         const questions: ServerQuestion[] = rawQuestions
           .filter(
@@ -240,12 +613,15 @@ async function startServer() {
           code,
           hostId: playerId,
           subject,
+          grade,
           phase: 'LOBBY',
           players: new Map(),
           questions,
           questionIndex: 0,
           questionStartedAt: 0,
           roundSeconds: 15,
+          levelNumber: 1,
+          levelLabel: 'Mudah',
           timerHandle: null,
           createdAt: Date.now(),
         };
@@ -308,6 +684,48 @@ async function startServer() {
         return;
       }
 
+      if (type === 'player:rename') {
+        if (!meta.roomCode || !meta.playerId) return;
+        const room = rooms.get(meta.roomCode);
+        const player = room?.players.get(meta.playerId);
+        if (!room || !player) return;
+        const nextName = String(msg.playerName || '').trim().slice(0, 40);
+        const nextClass = String(msg.className || '').trim().slice(0, 20);
+        if (nextName) player.name = nextName;
+        player.className = nextClass;
+        broadcastRoom(room);
+        return;
+      }
+
+      if (type === 'questions:replace') {
+        if (!meta.roomCode || !meta.playerId) return;
+        const room = rooms.get(meta.roomCode);
+        if (!room || room.hostId !== meta.playerId) return;
+        const rawQuestions = Array.isArray(msg.questions) ? msg.questions : [];
+        const valid: ServerQuestion[] = rawQuestions
+          .filter(
+            (q): q is ServerQuestion =>
+              Boolean(q) &&
+              typeof q === 'object' &&
+              typeof (q as ServerQuestion).question === 'string' &&
+              Array.isArray((q as ServerQuestion).options) &&
+              (q as ServerQuestion).options.length === 4 &&
+              typeof (q as ServerQuestion).correctIndex === 'number'
+          )
+          .slice(0, 15);
+        if (valid.length === 0) return;
+        room.questions = valid;
+        for (const p of room.players.values()) {
+          p.score = 0;
+          p.correctCount = 0;
+          p.answeredCurrent = false;
+          p.lastPick = null;
+          p.lastPoints = 0;
+        }
+        startQuestionAt(room, 0);
+        return;
+      }
+
       if (type === 'game:start') {
         if (!meta.roomCode || !meta.playerId) return;
         const room = rooms.get(meta.roomCode);
@@ -359,10 +777,11 @@ async function startServer() {
         player.lastPick = optIdx;
 
         if (optIdx === currentQ.correctIndex) {
+          const lvl = getLevelMeta(room.questionIndex, room.questions.length);
           const elapsedSec = Math.max(0, (Date.now() - room.questionStartedAt) / 1000);
           const remaining = Math.max(0, room.roundSeconds - elapsedSec);
           const speedBonus = Math.ceil(remaining / 3);
-          const gained = 10 + speedBonus;
+          const gained = lvl.basePoints + speedBonus;
           player.score += gained;
           player.correctCount += 1;
           player.lastPoints = gained;

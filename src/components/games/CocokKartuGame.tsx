@@ -1,5 +1,6 @@
 import { Check } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { buildProgressiveDeck } from '../../data/questionBank';
 import { GameResult, MatchPair } from '../../types/game';
 import { soundFX } from '../../utils/audio';
 import { shuffleArray } from '../../utils/storage';
@@ -8,6 +9,8 @@ import { GameHud } from '../GameHud';
 interface CocokKartuGameProps {
   playerName: string;
   pairs: MatchPair[];
+  seenIds: Set<string>;
+  onQuestionsSeen: (ids: string[]) => void;
   onFinish: (result: GameResult) => void;
   onExit: () => void;
 }
@@ -22,11 +25,13 @@ interface CardItem {
 export function CocokKartuGame({
   playerName,
   pairs,
+  seenIds,
+  onQuestionsSeen,
   onFinish,
   onExit,
 }: CocokKartuGameProps) {
   const [cards] = useState<CardItem[]>(() => {
-    const chosen = shuffleArray(pairs).slice(0, 8);
+    const chosen = buildProgressiveDeck(pairs, seenIds, 8);
     const list: CardItem[] = [];
     chosen.forEach((p) => {
       list.push({ uid: `${p.id}-s`, pairId: p.id, kind: 'soal', text: p.prompt });
@@ -62,6 +67,7 @@ export function CocokKartuGame({
       if (first.pairId === second.pairId && first.kind !== second.kind) {
         setTimeout(() => {
           soundFX.playCorrect();
+          onQuestionsSeen([first.pairId]);
           const nextMatched = [...matchedPairIds, first.pairId];
           const nextScore = score + 15;
           setMatchedPairIds(nextMatched);
@@ -76,6 +82,7 @@ export function CocokKartuGame({
               correctCount: totalPairs,
               totalCount: totalPairs,
               summaryNote: `Semua ${totalPairs} pasang kartu cocok dalam ${moves + 1} langkah.`,
+              questionTypeForRefresh: 'matchPairs',
             });
           }
         }, 320);

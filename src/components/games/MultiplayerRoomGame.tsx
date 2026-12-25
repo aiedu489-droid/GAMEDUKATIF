@@ -1,15 +1,21 @@
 import { Check, Copy, Crown, Play, Users, Wifi, WifiOff } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { GameResult, MultipleChoiceQuestion, SubjectFilter } from '../../types/game';
+import { buildProgressiveDeck } from '../../data/questionBank';
+import { GameResult, GradeFilter, MultipleChoiceQuestion, SubjectFilter } from '../../types/game';
 import { soundFX } from '../../utils/audio';
-import { shuffleArray } from '../../utils/storage';
+import { pickAutoPlayerNames } from '../../utils/storage';
 import { GameHud } from '../GameHud';
 
 interface MultiplayerRoomGameProps {
   playerName: string;
   classNameValue: string;
   selectedSubject: SubjectFilter;
+  selectedGrade: GradeFilter;
   questions: MultipleChoiceQuestion[];
+  students?: string[];
+  seenIds: Set<string>;
+  onChangeProfile: (name: string, className: string) => void;
+  onQuestionsSeen: (ids: string[]) => void;
   onFinish: (result: GameResult) => void;
   onExit: () => void;
 }
@@ -30,10 +36,13 @@ interface RoomStateView {
   code: string;
   hostId: string;
   subject: string;
+  grade: string;
   phase: 'LOBBY' | 'QUESTION' | 'REVEAL' | 'FINISHED';
   questionIndex: number;
   totalQuestions: number;
   roundSeconds: number;
+  levelNumber: number;
+  levelLabel: string;
   questionStartedAt: number;
   serverNow: number;
   currentQuestion: {
@@ -41,6 +50,8 @@ interface RoomStateView {
     question: string;
     options: [string, string, string, string];
     subject: string;
+    grade?: string;
+    difficulty?: string;
     correctIndex?: number;
     explanation?: string;
   } | null;
@@ -63,7 +74,12 @@ export function MultiplayerRoomGame({
   playerName,
   classNameValue,
   selectedSubject,
+  selectedGrade,
   questions,
+  students = [],
+  seenIds,
+  onChangeProfile,
+  onQuestionsSeen,
   onFinish,
   onExit,
 }: MultiplayerRoomGameProps) {
@@ -76,6 +92,12 @@ export function MultiplayerRoomGame({
     }
   }, []);
 
+  const [localName, setLocalName] = useState(() => {
+    const trimmed = playerName.trim();
+    if (trimmed && trimmed.toLowerCase() !== 'siswa') return trimmed;
+    return students[0]?.trim() || playerName;
+  });
+  const [localClass, setLocalClass] = useState(classNameValue);
   const [joinCode, setJoinCode] = useState(urlRoom);
   const [wsConnected, setWsConnected] = useState(false);
   const [room, setRoom] = useState<RoomStateView | null>(null);
@@ -84,6 +106,7 @@ export function MultiplayerRoomGame({
   const [localPick, setLocalPick] = useState<number | null>(null);
   const [timeLeft, setTimeLeft] = useState(15);
   const [questionCount, setQuestionCount] = useState<5 | 10>(10);
+  const [renameSaved, setRenameSaved] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const roomRef = useRef<RoomStateView | null>(null);
@@ -98,6 +121,8 @@ export function MultiplayerRoomGame({
     }
   }, []);
 
+  const effectiveName = localName.trim() || 'Siswa';
+
   useEffect(() => {
     let closedByUser = false;
     let reconnectTimer: number | null = null;
@@ -110,15 +135,14 @@ export function MultiplayerRoomGame({
       ws.onopen = () => {
         setWsConnected(true);
         setErrorMsg('');
-        // Re-sync if already inside a room
         if (roomRef.current?.code) {
           ws.send(
             JSON.stringify({
               type: 'room:join',
               roomCode: roomRef.current.code,
               playerId,
-              playerName: playerName || 'Siswa',
-              className: classNameValue,
+              playerName: localName.trim() || 'Siswa',
+              className: localClass.trim(),
             })
           );
         }
@@ -141,6 +165,9 @@ export function MultiplayerRoomGame({
               setLocalPick(null);
             }
             if (nextState.phase === 'REVEAL' && lastPhaseRef.current !== 'REVEAL') {
+              if (nextState.currentQuestion?.id) {
+                onQuestionsSeen([nextState.currentQuestion.id]);
+              }
               const me = nextState.players.find((p) => p.id === playerId);
               if (me && me.lastPoints > 0) soundFX.playCorrect();
               else soundFX.playWrong();
@@ -171,9 +198,8 @@ export function MultiplayerRoomGame({
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [classNameValue, playerId, playerName]);
+  }, [localClass, localName, onQuestionsSeen, playerId]);
 
-  // Countdown ticker aligned with server timestamps
   useEffect(() => {
     if (!room || room.phase !== 'QUESTION') return;
     const offset = Date.now() - room.serverNow;
@@ -188,14 +214,34 @@ export function MultiplayerRoomGame({
     return () => window.clearInterval(iv);
   }, [room]);
 
+  const handleSaveNameChange = (nextName: string, nextClass: string) => {
+    setLocalName(nextName);
+    setLocalClass(nextClass);
+    onChangeProfile(nextName, nextClass);
+  };
+
+  const handleRenameInLobby = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!localName.trim()) return;
+    onChangeProfile(localName.trim(), localClass.trim());
+    sendPayload({
+      type: 'player:rename',
+      playerName: localName.trim(),
+      className: localClass.trim(),
+    });
+    setRenameSaved(true);
+    setTimeout(() => setRenameSaved(false), 1800);
+  };
+
   const handleCreateRoom = () => {
-    const deck = shuffleArray(questions).slice(0, questionCount);
+    const deck = buildProgressiveDeck(questions, seenIds, questionCount);
     sendPayload({
       type: 'room:create',
       playerId,
-      playerName: playerName || 'Host',
-      className: classNameValue,
+      playerName: effectiveName,
+      className: localClass.trim(),
       subject: selectedSubject,
+      grade: selectedGrade,
       questions: deck,
     });
   };
@@ -204,12 +250,13 @@ export function MultiplayerRoomGame({
     e.preventDefault();
     const clean = joinCode.trim().toUpperCase();
     if (!clean) return;
+    onChangeProfile(localName.trim(), localClass.trim());
     sendPayload({
       type: 'room:join',
       roomCode: clean,
       playerId,
-      playerName: playerName || 'Siswa',
-      className: classNameValue,
+      playerName: effectiveName,
+      className: localClass.trim(),
     });
   };
 
@@ -243,117 +290,196 @@ export function MultiplayerRoomGame({
     <div className="min-h-screen bg-[#F4F7FB] flex flex-col justify-between pb-6">
       <GameHud
         title="Arena Kuis Live (Multiplayer)"
-        playerName={playerName || 'Pemain'}
+        playerName={me?.name || effectiveName}
         progressLabel={
           room
             ? room.phase === 'LOBBY'
               ? `Room ${room.code}`
               : `Soal ${room.questionIndex + 1}/${room.totalQuestions}`
-            : selectedSubject
+            : `${selectedSubject} · ${selectedGrade}`
         }
         score={me?.score ?? 0}
         timer={room?.phase === 'QUESTION' ? timeLeft : null}
-        extraMetric={wsConnected ? 'Terhubung' : 'Menyambung...'}
+        extraMetric={
+          room && (room.phase === 'QUESTION' || room.phase === 'REVEAL')
+            ? `Lv.${room.levelNumber} ${room.levelLabel}`
+            : wsConnected
+            ? 'Terhubung'
+            : 'Menyambung...'
+        }
         onExit={onExit}
       />
 
-      <main className="w-full max-w-5xl mx-auto px-4 flex-1 flex flex-col justify-center gap-5 py-2">
+      <main className="w-full max-w-5xl mx-auto px-4 flex-1 flex flex-col justify-center gap-4 py-2">
         {errorMsg && (
           <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-sm font-semibold text-center">
             {errorMsg}
           </div>
         )}
 
-        {/* Entry: Create or Join Room */}
+        {/* Entry: Name Setup + Create or Join Room */}
         {!room && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-            <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 flex flex-col justify-between">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <h2 className="font-display text-xl font-bold text-[#16233B]">
-                    Buat Room Baru (Host)
-                  </h2>
-                  {wsConnected ? (
-                    <Wifi className="w-5 h-5 text-emerald-600" />
-                  ) : (
-                    <WifiOff className="w-5 h-5 text-slate-400" />
+          <div className="space-y-4">
+            <section className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                <div className="sm:col-span-2">
+                  <label htmlFor="mp-name" className="block text-xs font-semibold text-slate-600 mb-1">
+                    Nama Anda di Papan Skor Multiplayer
+                  </label>
+                  <input
+                    id="mp-name"
+                    type="text"
+                    list="mp-student-roster"
+                    value={localName}
+                    onChange={(e) => handleSaveNameChange(e.target.value, localClass)}
+                    placeholder="Masukkan atau pilih nama siswa..."
+                    className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#F4F7FB] border border-slate-200 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white"
+                  />
+                  {students.length > 0 && (
+                    <datalist id="mp-student-roster">
+                      {students.map((st, idx) => (
+                        <option key={`${st}-${idx}`} value={st} />
+                      ))}
+                    </datalist>
                   )}
                 </div>
-                <p className="text-sm text-slate-600">
-                  Buat ruang kuis langsung untuk mata pelajaran <strong>{selectedSubject}</strong> dan bagikan kodenya ke siswa.
-                </p>
-
-                <div className="pt-2">
-                  <label className="block text-xs font-semibold text-slate-500 mb-1.5">
-                    Jumlah Soal Pertandingan
+                <div>
+                  <label htmlFor="mp-class" className="block text-xs font-semibold text-slate-600 mb-1">
+                    Kelas (opsional)
                   </label>
-                  <div className="flex gap-2">
-                    {([5, 10] as const).map((cnt) => (
-                      <button
-                        key={cnt}
-                        type="button"
-                        onClick={() => setQuestionCount(cnt)}
-                        className={`flex-1 min-h-[42px] rounded-xl border text-sm font-bold cursor-pointer ${
-                          questionCount === cnt
-                            ? 'bg-[#16233B] border-[#16233B] text-white'
-                            : 'bg-[#F4F7FB] border-slate-200 text-slate-700'
-                        }`}
-                      >
-                        {cnt} Soal
-                      </button>
-                    ))}
-                  </div>
+                  <input
+                    id="mp-class"
+                    type="text"
+                    value={localClass}
+                    onChange={(e) => handleSaveNameChange(localName, e.target.value)}
+                    placeholder="Contoh: 7A"
+                    className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#F4F7FB] border border-slate-200 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white"
+                  />
                 </div>
               </div>
 
-              <button
-                type="button"
-                disabled={!wsConnected}
-                onClick={handleCreateRoom}
-                className="w-full min-h-[52px] rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-display font-bold text-base cursor-pointer"
-              >
-                Buat Kode Room
-              </button>
+              {students.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                  <select
+                    aria-label="Pilih otomatis dari daftar siswa"
+                    value={students.includes(localName) ? localName : ''}
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        handleSaveNameChange(e.target.value, localClass);
+                      }
+                    }}
+                    className="flex-1 min-w-[200px] min-h-[38px] px-3 rounded-lg bg-[#F4F7FB] border border-slate-200 text-xs font-semibold text-[#16233B] cursor-pointer"
+                  >
+                    <option value="">Isi otomatis dari daftar siswa ({students.length})...</option>
+                    {students.map((st, idx) => (
+                      <option key={`${st}-${idx}`} value={st}>
+                        {idx + 1}. {st}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const [picked] = pickAutoPlayerNames(students, 1, undefined, true);
+                      handleSaveNameChange(picked, localClass);
+                    }}
+                    className="min-h-[38px] px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-[#16233B] text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    Acak Nama
+                  </button>
+                </div>
+              )}
             </section>
 
-            <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 flex flex-col justify-between">
-              <div className="space-y-2">
-                <h2 className="font-display text-xl font-bold text-[#16233B]">
-                  Gabung ke Room (Peserta)
-                </h2>
-                <p className="text-sm text-slate-600">
-                  Masukkan 6 karakter kode room dari guru atau teman Anda untuk ikut bermain bersama secara langsung.
-                </p>
-              </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 flex flex-col justify-between">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h2 className="font-display text-xl font-bold text-[#16233B]">
+                      Buat Room Baru (Host)
+                    </h2>
+                    {wsConnected ? (
+                      <Wifi className="w-5 h-5 text-emerald-600" />
+                    ) : (
+                      <WifiOff className="w-5 h-5 text-slate-400" />
+                    )}
+                  </div>
+                  <p className="text-sm text-slate-600">
+                    Ruang kuis untuk <strong>{selectedSubject}</strong> ({selectedGrade}). Level soal otomatis naik dari Mudah ke Sulit.
+                  </p>
 
-              <form onSubmit={handleJoinRoom} className="space-y-3">
-                <input
-                  type="text"
-                  maxLength={6}
-                  value={joinCode}
-                  onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
-                  placeholder="KODE ROOM (CONTOH: KLS482)"
-                  className="w-full min-h-[52px] px-4 rounded-xl bg-[#F4F7FB] border border-slate-300 font-mono-num text-center text-xl font-bold tracking-widest uppercase focus:outline-none focus:ring-2 focus:ring-blue-600"
-                />
+                  <div className="pt-2">
+                    <label className="block text-xs font-semibold text-slate-500 mb-1.5">
+                      Jumlah Soal Pertandingan
+                    </label>
+                    <div className="flex gap-2">
+                      {([5, 10] as const).map((cnt) => (
+                        <button
+                          key={cnt}
+                          type="button"
+                          onClick={() => setQuestionCount(cnt)}
+                          className={`flex-1 min-h-[42px] rounded-xl border text-sm font-bold cursor-pointer ${
+                            questionCount === cnt
+                              ? 'bg-[#16233B] border-[#16233B] text-white'
+                              : 'bg-[#F4F7FB] border-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {cnt} Soal
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
                 <button
-                  type="submit"
-                  disabled={!wsConnected || joinCode.trim().length < 4}
-                  className="w-full min-h-[52px] rounded-xl bg-[#16233B] hover:bg-slate-800 disabled:opacity-50 text-white font-display font-bold text-base cursor-pointer"
+                  type="button"
+                  disabled={!wsConnected}
+                  onClick={handleCreateRoom}
+                  className="w-full min-h-[52px] rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-display font-bold text-base cursor-pointer"
                 >
-                  Masuk Room
+                  Buat Kode Room
                 </button>
-              </form>
-            </section>
+              </section>
+
+              <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4 flex flex-col justify-between">
+                <div className="space-y-2">
+                  <h2 className="font-display text-xl font-bold text-[#16233B]">
+                    Gabung ke Room (Peserta)
+                  </h2>
+                  <p className="text-sm text-slate-600">
+                    Masukkan 6 karakter kode room dari guru atau teman Anda untuk ikut bermain bersama.
+                  </p>
+                </div>
+
+                <form onSubmit={handleJoinRoom} className="space-y-3">
+                  <input
+                    type="text"
+                    maxLength={6}
+                    value={joinCode}
+                    onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                    placeholder="KODE ROOM (CONTOH: KLS482)"
+                    className="w-full min-h-[52px] px-4 rounded-xl bg-[#F4F7FB] border border-slate-300 font-mono-num text-center text-xl font-bold tracking-widest uppercase focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!wsConnected || joinCode.trim().length < 4}
+                    className="w-full min-h-[52px] rounded-xl bg-[#16233B] hover:bg-slate-800 disabled:opacity-50 text-white font-display font-bold text-base cursor-pointer"
+                  >
+                    Masuk Room sebagai {effectiveName}
+                  </button>
+                </form>
+              </section>
+            </div>
           </div>
         )}
 
         {/* Lobby */}
         {room && room.phase === 'LOBBY' && (
-          <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-6">
+          <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
               <div>
                 <p className="text-xs font-semibold text-slate-500">
-                  Mapel: {room.subject} · {room.totalQuestions} Soal
+                  {room.subject} · {room.grade} · {room.totalQuestions} Soal Berjenjang
                 </p>
                 <div className="flex items-center gap-3 mt-1">
                   <span className="font-mono-num text-3xl sm:text-4xl font-extrabold tracking-widest text-blue-600">
@@ -390,6 +516,33 @@ export function MultiplayerRoomGame({
               )}
             </div>
 
+            {/* Quick Rename inside Lobby */}
+            <form
+              onSubmit={handleRenameInLobby}
+              className="flex flex-wrap items-center gap-2 p-3 rounded-xl bg-[#F4F7FB] border border-slate-200"
+            >
+              <input
+                type="text"
+                value={localName}
+                onChange={(e) => setLocalName(e.target.value)}
+                placeholder="Ganti nama Anda..."
+                className="flex-1 min-w-[160px] min-h-[40px] px-3 rounded-lg bg-white border border-slate-200 text-sm font-semibold"
+              />
+              <input
+                type="text"
+                value={localClass}
+                onChange={(e) => setLocalClass(e.target.value)}
+                placeholder="Kelas"
+                className="w-24 min-h-[40px] px-3 rounded-lg bg-white border border-slate-200 text-sm"
+              />
+              <button
+                type="submit"
+                className="min-h-[40px] px-4 rounded-lg bg-[#16233B] text-white text-xs font-semibold cursor-pointer"
+              >
+                {renameSaved ? 'Tersimpan' : 'Ubah Nama'}
+              </button>
+            </form>
+
             <div className="space-y-3">
               <div className="flex items-center gap-2 text-sm font-bold text-[#16233B]">
                 <Users className="w-4 h-4 text-blue-600" />
@@ -425,7 +578,7 @@ export function MultiplayerRoomGame({
             <div className="lg:col-span-8 space-y-4">
               <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-2">
                 <div className="text-xs font-semibold text-slate-500">
-                  Soal {room.questionIndex + 1}/{room.totalQuestions} · {room.currentQuestion.subject}
+                  Soal {room.questionIndex + 1}/{room.totalQuestions} · {room.currentQuestion.subject} · Level {room.levelNumber} ({room.levelLabel})
                 </div>
                 <h2 className="font-display text-xl sm:text-2xl font-bold text-[#16233B]">
                   {room.currentQuestion.question}
@@ -471,7 +624,7 @@ export function MultiplayerRoomGame({
                   <div className="space-y-1">
                     <p className="font-display font-bold text-base text-[#16233B]">
                       {me && me.lastPoints > 0
-                        ? `Benar! +${me.lastPoints} poin`
+                        ? `Benar! +${me.lastPoints} poin (Level ${room.levelNumber})`
                         : 'Pembahasan Soal'}
                     </p>
                     <p className="text-sm text-slate-600">
@@ -505,7 +658,6 @@ export function MultiplayerRoomGame({
               )}
             </div>
 
-            {/* Live Leaderboard */}
             <aside className="lg:col-span-4 bg-white border border-slate-200 rounded-2xl p-4 space-y-3">
               <div className="flex items-center justify-between pb-2 border-b border-slate-100">
                 <h3 className="font-display font-bold text-sm text-[#16233B]">
@@ -553,7 +705,7 @@ export function MultiplayerRoomGame({
           <section className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6 max-w-2xl mx-auto w-full">
             <div className="text-center space-y-1">
               <p className="text-xs font-semibold text-slate-500">
-                Room {room.code} · {room.subject}
+                Room {room.code} · {room.subject} · {room.grade}
               </p>
               <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-[#16233B]">
                 Podium Akhir Multiplayer
@@ -607,6 +759,7 @@ export function MultiplayerRoomGame({
                     score: me?.score ?? 0,
                     correctCount: me?.correctCount ?? 0,
                     totalCount: room.totalQuestions,
+                    questionTypeForRefresh: 'multipleChoice',
                     summaryNote: `Peringkat #${
                       room.players.findIndex((p) => p.id === playerId) + 1
                     } dari ${room.players.length} peserta di Room ${room.code}.`,

@@ -1,4 +1,4 @@
-import { GameMeta, QuestionBank, SubjectFilter } from '../types/game';
+import { DifficultyLevel, GameMeta, GradeFilter, QuestionBank, SubjectFilter } from '../types/game';
 
 export const SUBJECT_LIST: SubjectFilter[] = [
   'Semua Mapel',
@@ -9,6 +9,8 @@ export const SUBJECT_LIST: SubjectFilter[] = [
   'IPS & Sejarah',
   'PPKn',
 ];
+
+export const GRADE_LIST: GradeFilter[] = ['Semua Jenjang', 'SD', 'SMP', 'SMA'];
 
 export const GAME_CATALOG: GameMeta[] = [
   {
@@ -808,10 +810,120 @@ export function filterBySubject<T extends { subject: string }>(
     (item) => item.subject.toLowerCase() === subject.toLowerCase()
   );
   if (matched.length >= minRequired) return matched;
-  // Combine matched first, then top up from rest so game never runs out of questions
   if (matched.length > 0) {
     const rest = items.filter((item) => item.subject.toLowerCase() !== subject.toLowerCase());
     return [...matched, ...rest];
   }
   return items;
+}
+
+export function matchesGrade(itemGrade: string | undefined, selected: GradeFilter): boolean {
+  if (selected === 'Semua Jenjang') return true;
+  if (!itemGrade) return true;
+  return itemGrade.toUpperCase().includes(selected.toUpperCase());
+}
+
+export function filterBySubjectAndGrade<T extends { subject: string; grade?: string }>(
+  items: T[],
+  subject: SubjectFilter,
+  grade: GradeFilter,
+  minRequired = 4
+): T[] {
+  const byBoth = items.filter((item) => {
+    const okSubj = subject === 'Semua Mapel' || item.subject.toLowerCase() === subject.toLowerCase();
+    const okGrade = matchesGrade(item.grade, grade);
+    return okSubj && okGrade;
+  });
+
+  if (byBoth.length >= minRequired) return byBoth;
+
+  const bySubj = items.filter(
+    (item) => subject === 'Semua Mapel' || item.subject.toLowerCase() === subject.toLowerCase()
+  );
+  const byGrade = items.filter((item) => matchesGrade(item.grade, grade));
+
+  const seenIds = new Set<string>();
+  const combined: T[] = [];
+  const pushUnique = (list: T[]) => {
+    for (const it of list) {
+      const key = (it as { id?: string }).id ?? JSON.stringify(it);
+      if (!seenIds.has(key)) {
+        seenIds.add(key);
+        combined.push(it);
+      }
+    }
+  };
+
+  pushUnique(byBoth);
+  if (combined.length < minRequired) pushUnique(bySubj);
+  if (combined.length < minRequired) pushUnique(byGrade);
+  if (combined.length < minRequired) pushUnique(items);
+  return combined;
+}
+
+export function inferDifficulty(item: { grade?: string; difficulty?: DifficultyLevel }): DifficultyLevel {
+  if (item.difficulty) return item.difficulty;
+  const g = (item.grade || '').toUpperCase();
+  if (g.includes('SMA') && !g.includes('SD')) return 'Sulit';
+  if (g.includes('SMP') && !g.includes('SD')) return 'Sedang';
+  return 'Mudah';
+}
+
+function difficultyRank(diff: DifficultyLevel): number {
+  if (diff === 'Mudah') return 0;
+  if (diff === 'Sedang') return 1;
+  return 2;
+}
+
+function shuffleLocal<T>(arr: T[]): T[] {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+export function buildProgressiveDeck<T extends { id: string; grade?: string; difficulty?: DifficultyLevel }>(
+  items: T[],
+  seenIds: Set<string>,
+  targetCount: number
+): T[] {
+  const unseen = items.filter((it) => !seenIds.has(it.id));
+  const seen = items.filter((it) => seenIds.has(it.id));
+
+  // Prioritize unseen fresh questions first; top up with seen only if not enough unseen
+  const pool: T[] = [];
+  const takeFrom = (list: T[]) => {
+    const shuffled = shuffleLocal(list);
+    for (const item of shuffled) {
+      if (pool.length >= targetCount) break;
+      pool.push(item);
+    }
+  };
+
+  takeFrom(unseen);
+  if (pool.length < targetCount) {
+    takeFrom(seen);
+  }
+
+  // Sort progressively from Mudah -> Sedang -> Sulit so level gets harder over time
+  return pool.sort((a, b) => difficultyRank(inferDifficulty(a)) - difficultyRank(inferDifficulty(b)));
+}
+
+export function getLevelForIndex(index: number, total: number): {
+  level: 1 | 2 | 3;
+  label: DifficultyLevel;
+  seconds: number;
+  basePoints: number;
+} {
+  const safeTotal = Math.max(1, total);
+  const ratio = index / safeTotal;
+  if (ratio < 0.34) {
+    return { level: 1, label: 'Mudah', seconds: 15, basePoints: 10 };
+  }
+  if (ratio < 0.72) {
+    return { level: 2, label: 'Sedang', seconds: 12, basePoints: 15 };
+  }
+  return { level: 3, label: 'Sulit', seconds: 9, basePoints: 20 };
 }

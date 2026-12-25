@@ -1,30 +1,58 @@
-import { Check, Copy, Download, Plus, RotateCcw, Trash2, Upload, X } from 'lucide-react';
-import { useRef, useState } from 'react';
-import { SUBJECT_LIST } from '../data/questionBank';
 import {
+  Check,
+  Copy,
+  Database,
+  Download,
+  FileUp,
+  Loader2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { useRef, useState } from 'react';
+import { GRADE_LIST, SUBJECT_LIST } from '../data/questionBank';
+import {
+  CacheMetadata,
+  DifficultyLevel,
+  GradeFilter,
   MultipleChoiceQuestion,
   QuestionBank,
   ScoreRecord,
+  SubjectFilter,
   TrueFalseQuestion,
 } from '../types/game';
 import {
   downloadJSON,
   downloadScoresCSV,
   generateJempolStandaloneHTML,
+  generateQuestionsWithGemini,
+  mergeGeneratedQuestions,
+  mergeUploadedBank,
 } from '../utils/storage';
+
+export type TeacherTabKey = 'gemini' | 'soal' | 'skor' | 'siswa' | 'panduan';
 
 interface TeacherMenuModalProps {
   bank: QuestionBank;
+  cacheMeta: CacheMetadata;
+  seenIds: Set<string>;
   scores: ScoreRecord[];
   students: string[];
+  initialTab?: TeacherTabKey;
+  defaultSubject: SubjectFilter;
+  defaultGrade: GradeFilter;
   onUpdateBank: (next: QuestionBank) => void;
   onResetBank: () => void;
+  onClearCustomCache: () => void;
+  onClearSeenHistory: () => void;
   onClearScores: () => void;
   onUpdateStudents: (next: string[]) => void;
   onClose: () => void;
 }
-
-type TabKey = 'soal' | 'skor' | 'siswa' | 'panduan';
 
 const APPS_SCRIPT_SNIPPET = `function doPost(e) {
   var lock = LockService.getScriptLock();
@@ -59,22 +87,44 @@ const APPS_SCRIPT_SNIPPET = `function doPost(e) {
 
 export function TeacherMenuModal({
   bank,
+  cacheMeta,
+  seenIds,
   scores,
   students,
+  initialTab = 'gemini',
+  defaultSubject,
+  defaultGrade,
   onUpdateBank,
   onResetBank,
+  onClearCustomCache,
+  onClearSeenHistory,
   onClearScores,
   onUpdateStudents,
   onClose,
 }: TeacherMenuModalProps) {
-  const [tab, setTab] = useState<TabKey>('soal');
+  const [tab, setTab] = useState<TeacherTabKey>(initialTab);
   const [soalType, setSoalType] = useState<'tf' | 'mc'>('tf');
+
+  // Gemini generator state
+  const [gemType, setGemType] = useState<'multipleChoice' | 'trueFalse' | 'matchPairs' | 'wordScramble'>('multipleChoice');
+  const [gemSubject, setGemSubject] = useState<SubjectFilter>(defaultSubject);
+  const [gemGrade, setGemGrade] = useState<GradeFilter>(defaultGrade === 'Semua Jenjang' ? 'SMP' : defaultGrade);
+  const [gemDifficulty, setGemDifficulty] = useState<'Berjenjang' | DifficultyLevel>('Berjenjang');
+  const [gemCount, setGemCount] = useState<number>(6);
+  const [gemTopic, setGemTopic] = useState('');
+  const [gemSourceText, setGemSourceText] = useState('');
+  const [gemReplaceSeen, setGemReplaceSeen] = useState(true);
+  const [gemFile, setGemFile] = useState<{ name: string; mimeType: string; base64: string } | null>(null);
+  const [gemLoading, setGemLoading] = useState(false);
+  const [gemError, setGemError] = useState('');
 
   // Form True/False
   const [tfStatement, setTfStatement] = useState('');
   const [tfAnswer, setTfAnswer] = useState<boolean>(true);
   const [tfExp, setTfExp] = useState('');
   const [tfSubject, setTfSubject] = useState('IPA');
+  const [tfGrade, setTfGrade] = useState<GradeFilter>('SD');
+  const [tfDiff, setTfDiff] = useState<DifficultyLevel>('Mudah');
 
   // Form Multiple Choice
   const [mcQ, setMcQ] = useState('');
@@ -82,11 +132,107 @@ export function TeacherMenuModal({
   const [mcCorrect, setMcCorrect] = useState(0);
   const [mcExp, setMcExp] = useState('');
   const [mcSubject, setMcSubject] = useState('Matematika');
+  const [mcGrade, setMcGrade] = useState<GradeFilter>('SMP');
+  const [mcDiff, setMcDiff] = useState<DifficultyLevel>('Sedang');
 
   const [studentInput, setStudentInput] = useState(students.join(', '));
   const [importMsg, setImportMsg] = useState('');
+  const [uploadMode, setUploadMode] = useState<'merge' | 'replace'>('merge');
   const [copiedScript, setCopiedScript] = useState(false);
+
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const gemFileRef = useRef<HTMLInputElement | null>(null);
+
+  const handleGeminiFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setGemError('');
+
+    if (file.size > 6 * 1024 * 1024) {
+      setGemError('Ukuran file maksimal 6 MB.');
+      e.target.value = '';
+      return;
+    }
+
+    if (file.type === 'text/plain' || file.name.endsWith('.txt') || file.name.endsWith('.md')) {
+      const text = await file.text();
+      setGemSourceText(text.slice(0, 12000));
+      setGemFile(null);
+      setImportMsg(`Materi teks "${file.name}" dimuat. Klik Buat Soal dengan Gemini.`);
+      e.target.value = '';
+      return;
+    }
+
+    if (file.type.startsWith('image/') || file.type === 'application/pdf') {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || '');
+        const commaIdx = result.indexOf(',');
+        const base64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : '';
+        if (base64) {
+          setGemFile({ name: file.name, mimeType: file.type, base64 });
+        }
+      };
+      reader.readAsDataURL(file);
+    } else {
+      setGemError('Format file didukung: .txt, .md, .pdf, atau gambar (.png/.jpg).');
+    }
+    e.target.value = '';
+  };
+
+  const handleGenerateGemini = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGemError('');
+    setImportMsg('');
+    setGemLoading(true);
+    try {
+      const excludeStatements = [
+        ...bank.trueFalse.filter((q) => seenIds.has(q.id)).map((q) => q.statement),
+        ...bank.multipleChoice.filter((q) => seenIds.has(q.id)).map((q) => q.question),
+        ...bank.wordScramble.filter((q) => seenIds.has(q.id)).map((q) => q.word),
+      ].slice(0, 25);
+
+      const { questionType, items } = await generateQuestionsWithGemini({
+        questionType: gemType,
+        subject: gemSubject,
+        grade: gemGrade,
+        difficulty: gemDifficulty,
+        topic: gemTopic,
+        count: gemCount,
+        excludeStatements,
+        sourceText: gemSourceText,
+        fileData: gemFile ? { mimeType: gemFile.mimeType, base64: gemFile.base64 } : undefined,
+      });
+
+      const nextBank = mergeGeneratedQuestions(
+        bank,
+        questionType,
+        items,
+        gemReplaceSeen ? seenIds : undefined
+      );
+      onUpdateBank(nextBank);
+
+      const labelMap: Record<typeof questionType, string> = {
+        multipleChoice: 'Pilihan Ganda',
+        trueFalse: 'Benar/Salah',
+        matchPairs: 'Pasangan Kartu',
+        wordScramble: 'Susun Kata',
+      };
+      setImportMsg(
+        `Berhasil membuat ${items.length} soal ${labelMap[questionType]} baru dari Gemini dan tersimpan sementara di cache lokal.${
+          gemReplaceSeen && seenIds.size > 0 ? ' Soal yang sudah dikerjakan telah diganti.' : ''
+        }`
+      );
+      setGemFile(null);
+      if (gemReplaceSeen) {
+        onClearSeenHistory();
+      }
+    } catch (err) {
+      setGemError(err instanceof Error ? err.message : 'Gagal membuat soal dengan Gemini.');
+    } finally {
+      setGemLoading(false);
+    }
+  };
 
   const handleAddTF = (e: React.FormEvent) => {
     e.preventDefault();
@@ -96,8 +242,10 @@ export function TeacherMenuModal({
       statement: tfStatement.trim(),
       answer: tfAnswer,
       explanation: tfExp.trim() || (tfAnswer ? 'Pernyataan ini benar.' : 'Pernyataan ini salah.'),
-      subject: tfSubject.trim() || 'Umum',
-      grade: 'Kelas',
+      subject: tfSubject,
+      grade: tfGrade === 'Semua Jenjang' ? 'SD / SMP / SMA' : tfGrade,
+      difficulty: tfDiff,
+      source: 'manual',
     };
     onUpdateBank({
       ...bank,
@@ -105,6 +253,7 @@ export function TeacherMenuModal({
     });
     setTfStatement('');
     setTfExp('');
+    setImportMsg('Soal Benar/Salah ditambahkan ke cache lokal.');
   };
 
   const handleAddMC = (e: React.FormEvent) => {
@@ -116,8 +265,10 @@ export function TeacherMenuModal({
       options: [mcOpts[0].trim(), mcOpts[1].trim(), mcOpts[2].trim(), mcOpts[3].trim()],
       correctIndex: mcCorrect,
       explanation: mcExp.trim() || `Jawaban yang benar adalah ${mcOpts[mcCorrect].trim()}.`,
-      subject: mcSubject.trim() || 'Umum',
-      grade: 'Kelas',
+      subject: mcSubject,
+      grade: mcGrade === 'Semua Jenjang' ? 'SD / SMP / SMA' : mcGrade,
+      difficulty: mcDiff,
+      source: 'manual',
     };
     onUpdateBank({
       ...bank,
@@ -126,6 +277,7 @@ export function TeacherMenuModal({
     setMcQ('');
     setMcOpts(['', '', '', '']);
     setMcExp('');
+    setImportMsg('Soal Pilihan Ganda ditambahkan ke cache lokal.');
   };
 
   const handleDeleteTF = (id: string) => {
@@ -154,19 +306,13 @@ export function TeacherMenuModal({
         setImportMsg('Format JSON tidak dikenali.');
         return;
       }
-      onUpdateBank({
-        trueFalse: Array.isArray(parsed.trueFalse) && parsed.trueFalse.length > 0 ? parsed.trueFalse : bank.trueFalse,
-        multipleChoice:
-          Array.isArray(parsed.multipleChoice) && parsed.multipleChoice.length > 0
-            ? parsed.multipleChoice
-            : bank.multipleChoice,
-        matchPairs: Array.isArray(parsed.matchPairs) && parsed.matchPairs.length >= 6 ? parsed.matchPairs : bank.matchPairs,
-        sortDecks: Array.isArray(parsed.sortDecks) && parsed.sortDecks.length > 0 ? parsed.sortDecks : bank.sortDecks,
-        wordScramble:
-          Array.isArray(parsed.wordScramble) && parsed.wordScramble.length > 0 ? parsed.wordScramble : bank.wordScramble,
-        traceItems: Array.isArray(parsed.traceItems) && parsed.traceItems.length > 0 ? parsed.traceItems : bank.traceItems,
-      });
-      setImportMsg('Bank soal berhasil diimpor.');
+      const next = mergeUploadedBank(bank, parsed, uploadMode);
+      onUpdateBank(next);
+      setImportMsg(
+        `File "${file.name}" berhasil diunggah (${
+          uploadMode === 'merge' ? 'digabung' : 'mengganti bank soal'
+        }) dan tersimpan sementara di cache lokal browser.`
+      );
     } catch {
       setImportMsg('Gagal membaca file JSON. Pastikan format valid.');
     } finally {
@@ -206,6 +352,9 @@ export function TeacherMenuModal({
     }
   };
 
+  const totalBankCount =
+    bank.trueFalse.length + bank.multipleChoice.length + bank.matchPairs.length + bank.wordScramble.length;
+
   return (
     <div className="fixed inset-0 z-50 bg-[#16233B]/75 flex items-center justify-center p-3 sm:p-6">
       <div className="w-full max-w-4xl max-h-[92vh] bg-white border border-slate-200 rounded-2xl flex flex-col overflow-hidden">
@@ -213,10 +362,16 @@ export function TeacherMenuModal({
         <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
           <div>
             <h2 className="font-display text-xl font-bold text-[#16233B]">
-              Menu Guru & Pengelolaan Soal
+              Menu Guru, Gemini & Bank Soal
             </h2>
             <p className="text-xs text-slate-500">
-              Data tersimpan otomatis di browser (localStorage) · Ekspor JSON & CSV tersedia
+              <span>{totalBankCount} soal di cache lokal</span>
+              <span className="mx-1.5" aria-hidden="true">·</span>
+              <span>{cacheMeta.geminiCount} dari Gemini</span>
+              <span className="mx-1.5" aria-hidden="true">·</span>
+              <span>{cacheMeta.uploadedCount} unggahan</span>
+              <span className="mx-1.5" aria-hidden="true">·</span>
+              <span>{seenIds.size} sudah dikerjakan</span>
             </p>
           </div>
           <button
@@ -233,7 +388,8 @@ export function TeacherMenuModal({
         <div className="px-5 py-3 bg-[#F4F7FB] border-b border-slate-200 flex flex-wrap items-center gap-2">
           {(
             [
-              { id: 'soal', label: 'Bank Soal' },
+              { id: 'gemini', label: 'Buat Soal (Gemini)' },
+              { id: 'soal', label: 'Bank Soal & Upload' },
               { id: 'skor', label: `Rekap Skor (${scores.length})` },
               { id: 'siswa', label: `Daftar Siswa (${students.length})` },
               { id: 'panduan', label: 'Panduan & Ekspor HTML' },
@@ -245,6 +401,7 @@ export function TeacherMenuModal({
               onClick={() => {
                 setTab(item.id);
                 setImportMsg('');
+                setGemError('');
               }}
               className={`px-3.5 py-2 min-h-[40px] rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                 tab === item.id
@@ -258,15 +415,241 @@ export function TeacherMenuModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-6">
+        <div className="flex-1 overflow-y-auto p-5 space-y-5">
           {importMsg && (
-            <div className="px-4 py-2.5 rounded-xl bg-blue-50 border border-blue-200 text-blue-800 text-sm font-medium">
+            <div className="px-4 py-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-sm font-medium">
               {importMsg}
             </div>
           )}
+          {gemError && (
+            <div className="px-4 py-3 rounded-xl bg-red-50 border border-red-200 text-red-800 text-sm font-medium">
+              {gemError}
+            </div>
+          )}
 
+          {/* GEMINI GENERATOR TAB */}
+          {tab === 'gemini' && (
+            <form onSubmit={handleGenerateGemini} className="space-y-4">
+              <div className="p-4 rounded-xl bg-blue-50/70 border border-blue-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2 font-display font-bold text-[#16233B]">
+                    <Sparkles className="w-4 h-4 text-blue-600" />
+                    <span>Generator Soal Otomatis Gemini</span>
+                  </div>
+                  <p className="text-xs text-slate-600">
+                    Hasil soal otomatis tersimpan sementara di cache lokal browser dan langsung siap dimainkan di semua mode.
+                  </p>
+                </div>
+                {seenIds.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearSeenHistory();
+                      setImportMsg('Riwayat soal yang sudah dikerjakan telah direset.');
+                    }}
+                    className="px-3 py-2 min-h-[38px] rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Reset Riwayat ({seenIds.size})</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Jenis Soal</label>
+                  <select
+                    value={gemType}
+                    onChange={(e) => setGemType(e.target.value as typeof gemType)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F7FB] border border-slate-200 text-sm font-semibold"
+                  >
+                    <option value="multipleChoice">Pilihan Ganda A–D</option>
+                    <option value="trueFalse">Benar / Salah</option>
+                    <option value="matchPairs">Pasangan Kartu</option>
+                    <option value="wordScramble">Susun Kata</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Mata Pelajaran</label>
+                  <select
+                    value={gemSubject}
+                    onChange={(e) => setGemSubject(e.target.value as SubjectFilter)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F7FB] border border-slate-200 text-sm font-semibold"
+                  >
+                    {SUBJECT_LIST.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Jenjang</label>
+                  <select
+                    value={gemGrade}
+                    onChange={(e) => setGemGrade(e.target.value as GradeFilter)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F7FB] border border-slate-200 text-sm font-semibold"
+                  >
+                    {GRADE_LIST.map((g) => (
+                      <option key={g} value={g}>
+                        {g}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Tingkat Kesulitan</label>
+                  <select
+                    value={gemDifficulty}
+                    onChange={(e) => setGemDifficulty(e.target.value as typeof gemDifficulty)}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F7FB] border border-slate-200 text-sm font-semibold"
+                  >
+                    <option value="Berjenjang">Berjenjang (Mudah → Sulit)</option>
+                    <option value="Mudah">Mudah</option>
+                    <option value="Sedang">Sedang</option>
+                    <option value="Sulit">Sulit</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Topik / Materi Spesifik (opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={gemTopic}
+                    onChange={(e) => setGemTopic(e.target.value)}
+                    placeholder="Contoh: Pecahan senilai, Sistem pencernaan, Teks eksplanasi..."
+                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#F4F7FB] border border-slate-200 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Jumlah Soal</label>
+                  <select
+                    value={gemCount}
+                    onChange={(e) => setGemCount(Number(e.target.value))}
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F7FB] border border-slate-200 text-sm font-semibold"
+                  >
+                    <option value={5}>5 Soal</option>
+                    <option value={6}>6 Soal</option>
+                    <option value={10}>10 Soal</option>
+                    <option value={12}>12 Soal</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Optional material upload or pasted notes */}
+              <div className="p-4 rounded-xl bg-[#F4F7FB] border border-slate-200 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-slate-700">
+                    Materi Sumber / Upload Catatan (opsional)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={gemFileRef}
+                      type="file"
+                      accept=".txt,.md,.pdf,image/*"
+                      onChange={handleGeminiFileChange}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => gemFileRef.current?.click()}
+                      className="px-3 py-1.5 min-h-[36px] rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <FileUp className="w-3.5 h-3.5 text-blue-600" />
+                      <span>Upload PDF / Gambar / TXT</span>
+                    </button>
+                  </div>
+                </div>
+                {gemFile && (
+                  <div className="px-3 py-2 rounded-lg bg-white border border-blue-200 text-xs font-medium text-blue-800 flex items-center justify-between gap-2">
+                    <span className="truncate">Lampiran: {gemFile.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => setGemFile(null)}
+                      className="text-slate-400 hover:text-red-600 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+                <textarea
+                  value={gemSourceText}
+                  onChange={(e) => setGemSourceText(e.target.value)}
+                  rows={3}
+                  placeholder="Tempel ringkasan materi atau biarkan kosong agar Gemini membuat soal kurikulum otomatis..."
+                  className="w-full p-3 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+
+              <label className="flex items-start gap-2.5 text-xs sm:text-sm text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={gemReplaceSeen}
+                  onChange={(e) => setGemReplaceSeen(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 accent-blue-600"
+                />
+                <span>
+                  Ganti soal yang sudah pernah dikerjakan ({seenIds.size} soal) dengan soal baru dari Gemini.
+                </span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={gemLoading}
+                className="w-full min-h-[52px] px-5 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-display font-bold text-base inline-flex items-center justify-center gap-2.5 cursor-pointer"
+              >
+                {gemLoading ? (
+                  <>
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                    <span>Gemini sedang menyusun soal...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-5 h-5" />
+                    <span>Buat Soal Baru dengan Gemini</span>
+                  </>
+                )}
+              </button>
+            </form>
+          )}
+
+          {/* BANK SOAL & UPLOAD CACHE TAB */}
           {tab === 'soal' && (
-            <div className="space-y-6">
+            <div className="space-y-5">
+              {/* Local Cache Notice */}
+              <div className="p-4 rounded-xl bg-[#F4F7FB] border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 text-xs text-slate-700">
+                  <Database className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-semibold text-[#16233B]">
+                      Penyimpanan Cache Lokal Sementara (Browser ini)
+                    </p>
+                    <p className="text-slate-600">
+                      Soal unggahan & Gemini disimpan di <strong>localStorage</strong>.
+                      {cacheMeta.lastUpdated
+                        ? ` Terakhir diperbarui: ${new Date(cacheMeta.lastUpdated).toLocaleString('id-ID')}.`
+                        : ' Belum ada file tambahan diunggah.'}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearCustomCache();
+                      setImportMsg('Soal tambahan dari cache lokal (Gemini/upload) telah dihapus.');
+                    }}
+                    className="px-3 py-1.5 min-h-[36px] rounded-lg bg-white border border-slate-200 text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                  >
+                    Bersihkan Cache Tambahan
+                  </button>
+                </div>
+              </div>
+
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2 p-1 bg-slate-100 rounded-xl">
                   <button
@@ -290,6 +673,14 @@ export function TeacherMenuModal({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={uploadMode}
+                    onChange={(e) => setUploadMode(e.target.value as 'merge' | 'replace')}
+                    className="min-h-[40px] px-2.5 rounded-xl bg-[#F4F7FB] border border-slate-200 text-xs font-semibold"
+                  >
+                    <option value="merge">Mode Upload: Gabung</option>
+                    <option value="replace">Mode Upload: Ganti</option>
+                  </select>
                   <input
                     ref={fileRef}
                     type="file"
@@ -303,7 +694,7 @@ export function TeacherMenuModal({
                     className="px-3.5 py-2 min-h-[40px] rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Upload className="w-4 h-4 text-blue-600" />
-                    <span>Impor JSON</span>
+                    <span>Upload JSON</span>
                   </button>
                   <button
                     type="button"
@@ -334,7 +725,7 @@ export function TeacherMenuModal({
                     className="bg-[#F4F7FB] border border-slate-200 rounded-xl p-4 space-y-3"
                   >
                     <h3 className="font-display font-bold text-sm text-[#16233B]">
-                      Tambah Soal Benar / Salah (Dipakai Game Jempol, Miring Kepala, Ular Tangga, Roda Putar)
+                      Tambah Soal Benar / Salah Manual
                     </h3>
                     <textarea
                       value={tfStatement}
@@ -344,41 +735,63 @@ export function TeacherMenuModal({
                       required
                       className="w-full p-3 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
                     />
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                       <select
                         value={tfAnswer ? 'true' : 'false'}
                         onChange={(e) => setTfAnswer(e.target.value === 'true')}
-                        className="min-h-[44px] px-3 rounded-xl bg-white border border-slate-200 text-sm font-semibold"
+                        className="min-h-[42px] px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold"
                       >
-                        <option value="true">Jawaban: BENAR</option>
-                        <option value="false">Jawaban: SALAH</option>
+                        <option value="true">Kunci: BENAR</option>
+                        <option value="false">Kunci: SALAH</option>
                       </select>
                       <select
                         value={tfSubject}
                         onChange={(e) => setTfSubject(e.target.value)}
-                        className="min-h-[44px] px-3 rounded-xl bg-white border border-slate-200 text-sm font-semibold"
+                        className="min-h-[42px] px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold"
                       >
                         {SUBJECT_LIST.filter((s) => s !== 'Semua Mapel').map((s) => (
                           <option key={s} value={s}>
-                            Mapel: {s}
+                            {s}
                           </option>
                         ))}
                       </select>
+                      <select
+                        value={tfGrade}
+                        onChange={(e) => setTfGrade(e.target.value as GradeFilter)}
+                        className="min-h-[42px] px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold"
+                      >
+                        {GRADE_LIST.filter((g) => g !== 'Semua Jenjang').map((g) => (
+                          <option key={g} value={g}>
+                            Jenjang {g}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={tfDiff}
+                        onChange={(e) => setTfDiff(e.target.value as DifficultyLevel)}
+                        className="min-h-[42px] px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold"
+                      >
+                        <option value="Mudah">Mudah</option>
+                        <option value="Sedang">Sedang</option>
+                        <option value="Sulit">Sulit</option>
+                      </select>
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <input
+                        type="text"
+                        value={tfExp}
+                        onChange={(e) => setTfExp(e.target.value)}
+                        placeholder="Penjelasan singkat setelah menjawab (opsional)"
+                        className="flex-1 min-h-[42px] px-3 rounded-xl bg-white border border-slate-200 text-sm"
+                      />
                       <button
                         type="submit"
-                        className="min-h-[44px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="min-h-[42px] px-5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm inline-flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <Plus className="w-4 h-4" />
                         <span>Tambah Soal</span>
                       </button>
                     </div>
-                    <input
-                      type="text"
-                      value={tfExp}
-                      onChange={(e) => setTfExp(e.target.value)}
-                      placeholder="Penjelasan singkat setelah menjawab (opsional)"
-                      className="w-full min-h-[42px] px-3 rounded-xl bg-white border border-slate-200 text-sm"
-                    />
                   </form>
 
                   <div className="space-y-2">
@@ -393,9 +806,25 @@ export function TeacherMenuModal({
                             <span className="mx-1.5" aria-hidden="true">·</span>
                             <span>{q.subject}</span>
                             <span className="mx-1.5" aria-hidden="true">·</span>
+                            <span>{q.grade}</span>
+                            <span className="mx-1.5" aria-hidden="true">·</span>
                             <span className={q.answer ? 'text-emerald-700 font-bold' : 'text-red-700 font-bold'}>
                               {q.answer ? 'BENAR' : 'SALAH'}
                             </span>
+                            {q.source && q.source !== 'default' && (
+                              <>
+                                <span className="mx-1.5" aria-hidden="true">·</span>
+                                <span className="text-blue-600 font-semibold">
+                                  {q.source === 'gemini' ? 'Gemini' : q.source === 'upload' ? 'Upload' : 'Manual'}
+                                </span>
+                              </>
+                            )}
+                            {seenIds.has(q.id) && (
+                              <>
+                                <span className="mx-1.5" aria-hidden="true">·</span>
+                                <span className="text-slate-400">Sudah dikerjakan</span>
+                              </>
+                            )}
                           </div>
                           <p className="text-sm font-medium text-[#16233B]">{q.statement}</p>
                           <p className="text-xs text-slate-500">{q.explanation}</p>
@@ -419,7 +848,7 @@ export function TeacherMenuModal({
                     className="bg-[#F4F7FB] border border-slate-200 rounded-xl p-4 space-y-3"
                   >
                     <h3 className="font-display font-bold text-sm text-[#16233B]">
-                      Tambah Soal Pilihan Ganda A–D (Dipakai Kuis A–D & Tangkap Jawaban)
+                      Tambah Soal Pilihan Ganda A–D Manual
                     </h3>
                     <textarea
                       value={mcQ}
@@ -451,43 +880,65 @@ export function TeacherMenuModal({
                         />
                       ))}
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                       <select
                         value={mcCorrect}
                         onChange={(e) => setMcCorrect(Number(e.target.value))}
-                        className="min-h-[44px] px-3 rounded-xl bg-white border border-slate-200 text-sm font-semibold"
+                        className="min-h-[42px] px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold"
                       >
-                        <option value={0}>Kunci Jawaban: A</option>
-                        <option value={1}>Kunci Jawaban: B</option>
-                        <option value={2}>Kunci Jawaban: C</option>
-                        <option value={3}>Kunci Jawaban: D</option>
+                        <option value={0}>Kunci: A</option>
+                        <option value={1}>Kunci: B</option>
+                        <option value={2}>Kunci: C</option>
+                        <option value={3}>Kunci: D</option>
                       </select>
                       <select
                         value={mcSubject}
                         onChange={(e) => setMcSubject(e.target.value)}
-                        className="min-h-[44px] px-3 rounded-xl bg-white border border-slate-200 text-sm font-semibold"
+                        className="min-h-[42px] px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold"
                       >
                         {SUBJECT_LIST.filter((s) => s !== 'Semua Mapel').map((s) => (
                           <option key={s} value={s}>
-                            Mapel: {s}
+                            {s}
                           </option>
                         ))}
                       </select>
+                      <select
+                        value={mcGrade}
+                        onChange={(e) => setMcGrade(e.target.value as GradeFilter)}
+                        className="min-h-[42px] px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold"
+                      >
+                        {GRADE_LIST.filter((g) => g !== 'Semua Jenjang').map((g) => (
+                          <option key={g} value={g}>
+                            Jenjang {g}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={mcDiff}
+                        onChange={(e) => setMcDiff(e.target.value as DifficultyLevel)}
+                        className="min-h-[42px] px-2.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold"
+                      >
+                        <option value="Mudah">Mudah</option>
+                        <option value="Sedang">Sedang</option>
+                        <option value="Sulit">Sulit</option>
+                      </select>
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <input
+                        type="text"
+                        value={mcExp}
+                        onChange={(e) => setMcExp(e.target.value)}
+                        placeholder="Penjelasan singkat (opsional)"
+                        className="flex-1 min-h-[42px] px-3 rounded-xl bg-white border border-slate-200 text-sm"
+                      />
                       <button
                         type="submit"
-                        className="min-h-[44px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="min-h-[42px] px-5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm inline-flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <Plus className="w-4 h-4" />
                         <span>Tambah Soal</span>
                       </button>
                     </div>
-                    <input
-                      type="text"
-                      value={mcExp}
-                      onChange={(e) => setMcExp(e.target.value)}
-                      placeholder="Penjelasan singkat (opsional)"
-                      className="w-full min-h-[42px] px-3 rounded-xl bg-white border border-slate-200 text-sm"
-                    />
                   </form>
 
                   <div className="space-y-2">
@@ -502,9 +953,25 @@ export function TeacherMenuModal({
                             <span className="mx-1.5" aria-hidden="true">·</span>
                             <span>{q.subject}</span>
                             <span className="mx-1.5" aria-hidden="true">·</span>
+                            <span>{q.grade}</span>
+                            <span className="mx-1.5" aria-hidden="true">·</span>
                             <span className="text-emerald-700 font-bold">
                               Kunci: {['A', 'B', 'C', 'D'][q.correctIndex]}
                             </span>
+                            {q.source && q.source !== 'default' && (
+                              <>
+                                <span className="mx-1.5" aria-hidden="true">·</span>
+                                <span className="text-blue-600 font-semibold">
+                                  {q.source === 'gemini' ? 'Gemini' : q.source === 'upload' ? 'Upload' : 'Manual'}
+                                </span>
+                              </>
+                            )}
+                            {seenIds.has(q.id) && (
+                              <>
+                                <span className="mx-1.5" aria-hidden="true">·</span>
+                                <span className="text-slate-400">Sudah dikerjakan</span>
+                              </>
+                            )}
                           </div>
                           <p className="text-sm font-medium text-[#16233B]">{q.question}</p>
                           <p className="text-xs text-slate-500">
@@ -566,6 +1033,7 @@ export function TeacherMenuModal({
                         <th className="py-3 px-4">Waktu</th>
                         <th className="py-3 px-4">Nama Siswa</th>
                         <th className="py-3 px-4">Kelas</th>
+                        <th className="py-3 px-4">Jenjang</th>
                         <th className="py-3 px-4">Game</th>
                         <th className="py-3 px-4 text-right">Benar</th>
                         <th className="py-3 px-4 text-right">Skor</th>
@@ -584,6 +1052,7 @@ export function TeacherMenuModal({
                           </td>
                           <td className="py-2.5 px-4 font-semibold text-[#16233B]">{row.playerName}</td>
                           <td className="py-2.5 px-4 text-slate-600">{row.className || '-'}</td>
+                          <td className="py-2.5 px-4 text-slate-600">{row.grade || '-'}</td>
                           <td className="py-2.5 px-4 text-slate-700">{row.gameName}</td>
                           <td className="py-2.5 px-4 text-right font-mono-num text-slate-700">
                             {row.correctCount}/{row.totalCount}

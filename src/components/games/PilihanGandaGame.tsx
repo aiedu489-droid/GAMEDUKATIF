@@ -1,34 +1,46 @@
 import { CheckCircle2, User, Users, XCircle } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { buildProgressiveDeck, getLevelForIndex } from '../../data/questionBank';
 import { GameResult, MultipleChoiceQuestion } from '../../types/game';
 import { soundFX } from '../../utils/audio';
-import { shuffleArray } from '../../utils/storage';
+import { pickAutoPlayerNames } from '../../utils/storage';
 import { GameHud } from '../GameHud';
 
 interface PilihanGandaGameProps {
   playerName: string;
+  students?: string[];
   questions: MultipleChoiceQuestion[];
+  seenIds: Set<string>;
+  onQuestionsSeen: (ids: string[]) => void;
   onFinish: (result: GameResult) => void;
   onExit: () => void;
 }
 
 const TOTAL_ROUNDS = 10;
-const QUESTION_SECONDS = 15;
 
 export function PilihanGandaGame({
   playerName,
+  students = [],
   questions,
+  seenIds,
+  onQuestionsSeen,
   onFinish,
   onExit,
 }: PilihanGandaGameProps) {
   const [mode, setMode] = useState<'solo' | 'duel'>('solo');
+  const [duelNames, setDuelNames] = useState<[string, string]>(() => {
+    const auto = pickAutoPlayerNames(students, 2, playerName, false);
+    return [auto[0], auto[1]];
+  });
   const [deck] = useState<MultipleChoiceQuestion[]>(() =>
-    shuffleArray(questions).slice(0, TOTAL_ROUNDS)
+    buildProgressiveDeck(questions, seenIds, TOTAL_ROUNDS)
   );
   const [index, setIndex] = useState(0);
+  const levelMeta = getLevelForIndex(index, deck.length);
+
   const [scores, setScores] = useState<[number, number]>([0, 0]);
   const [correctCounts, setCorrectCounts] = useState<[number, number]>([0, 0]);
-  const [timeLeft, setTimeLeft] = useState(QUESTION_SECONDS);
+  const [timeLeft, setTimeLeft] = useState(levelMeta.seconds);
   const [pickedIndex, setPickedIndex] = useState<number | null>(null);
   const [resolved, setResolved] = useState(false);
 
@@ -36,7 +48,7 @@ export function PilihanGandaGame({
 
   const scoresRef = useRef<[number, number]>([0, 0]);
   const correctsRef = useRef<[number, number]>([0, 0]);
-  const timeRef = useRef(QUESTION_SECONDS);
+  const timeRef = useRef(levelMeta.seconds);
   timeRef.current = timeLeft;
 
   const current = deck[index];
@@ -51,14 +63,16 @@ export function PilihanGandaGame({
       if (resolved) return;
       setResolved(true);
       setPickedIndex(optIdx);
+      onQuestionsSeen([current.id]);
 
       const isCorrect = optIdx !== null && optIdx === current.correctIndex;
       if (isCorrect) {
         soundFX.playCorrect();
         const speedBonus = Math.ceil(timeRef.current / 3);
+        const lvl = getLevelForIndex(index, deck.length);
         const nextScores: [number, number] = [...scoresRef.current] as [number, number];
         const nextCorrects: [number, number] = [...correctsRef.current] as [number, number];
-        nextScores[activePlayer] += 10 + speedBonus;
+        nextScores[activePlayer] += lvl.basePoints + speedBonus;
         nextCorrects[activePlayer] += 1;
         scoresRef.current = nextScores;
         correctsRef.current = nextCorrects;
@@ -68,7 +82,7 @@ export function PilihanGandaGame({
         soundFX.playWrong();
       }
     },
-    [activePlayer, current.correctIndex, resolved]
+    [activePlayer, current.correctIndex, current.id, deck.length, index, onQuestionsSeen, resolved]
   );
 
   const handleNext = useCallback(() => {
@@ -77,16 +91,19 @@ export function PilihanGandaGame({
       soundFX.playWin();
       if (mode === 'duel') {
         const [s1, s2] = scoresRef.current;
+        const p1 = duelNames[0].trim() || 'Pemain 1';
+        const p2 = duelNames[1].trim() || 'Pemain 2';
         const winner =
           s1 === s2
-            ? 'Hasil seri antara Pemain 1 dan Pemain 2!'
+            ? `Hasil seri antara ${p1} dan ${p2}!`
             : s1 > s2
-            ? `${playerName || 'Pemain 1'} menang (${s1} vs ${s2})!`
-            : `Pemain 2 menang (${s2} vs ${s1})!`;
+            ? `${p1} menang (${s1} vs ${s2})!`
+            : `${p2} menang (${s2} vs ${s1})!`;
         onFinish({
           score: Math.max(s1, s2),
           correctCount: correctsRef.current[0] + correctsRef.current[1],
           totalCount: deck.length,
+          questionTypeForRefresh: 'multipleChoice',
           summaryNote: winner,
         });
       } else {
@@ -94,16 +111,18 @@ export function PilihanGandaGame({
           score: scoresRef.current[0],
           correctCount: correctsRef.current[0],
           totalCount: deck.length,
-          summaryNote: 'Kuis Pilihan Ganda selesai dengan bonus kecepatan!',
+          questionTypeForRefresh: 'multipleChoice',
+          summaryNote: 'Kuis Pilihan Ganda selesai dengan bonus kecepatan dan level bertahap!',
         });
       }
       return;
     }
+    const nextLvl = getLevelForIndex(nextIdx, deck.length);
     setIndex(nextIdx);
-    setTimeLeft(QUESTION_SECONDS);
+    setTimeLeft(nextLvl.seconds);
     setPickedIndex(null);
     setResolved(false);
-  }, [deck.length, index, mode, onFinish, playerName]);
+  }, [deck.length, duelNames, index, mode, onFinish]);
 
   useEffect(() => {
     if (resolved) return;
@@ -114,7 +133,7 @@ export function PilihanGandaGame({
           handlePick(null);
           return 0;
         }
-        if (prev <= 6) soundFX.playTick();
+        if (prev <= 5) soundFX.playTick();
         return prev - 1;
       });
     }, 1000);
@@ -123,6 +142,8 @@ export function PilihanGandaGame({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && target.tagName === 'INPUT') return;
       if (resolved) {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
@@ -141,12 +162,9 @@ export function PilihanGandaGame({
     return () => window.removeEventListener('keydown', onKey);
   }, [resolved, handlePick, handleNext]);
 
-  const activeName =
-    mode === 'duel'
-      ? activePlayer === 0
-        ? playerName || 'Pemain 1'
-        : 'Pemain 2'
-      : playerName;
+  const p1Label = duelNames[0].trim() || 'Pemain 1';
+  const p2Label = duelNames[1].trim() || 'Pemain 2';
+  const activeName = mode === 'duel' ? (activePlayer === 0 ? p1Label : p2Label) : playerName;
 
   return (
     <div className="min-h-screen bg-[#F4F7FB] flex flex-col justify-between pb-6">
@@ -156,12 +174,11 @@ export function PilihanGandaGame({
         progressLabel={`Soal ${index + 1}/${deck.length}`}
         score={scores[activePlayer]}
         timer={!resolved ? timeLeft : null}
-        extraMetric={current.subject}
+        extraMetric={`Lv.${levelMeta.level} ${levelMeta.label}`}
         onExit={onExit}
       />
 
       <main className="w-full max-w-4xl mx-auto px-4 flex-1 flex flex-col justify-center gap-4 py-2">
-        {/* Solo / Duel 2P Switcher (available at start) */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="inline-flex p-1 bg-white border border-slate-200 rounded-xl">
             <button
@@ -189,20 +206,59 @@ export function PilihanGandaGame({
           </div>
 
           {mode === 'duel' && (
-            <div className="flex items-center gap-4 text-xs sm:text-sm font-bold">
-              <span className={activePlayer === 0 ? 'text-blue-600' : 'text-slate-500'}>
-                {playerName || 'Pemain 1'}: {scores[0]} ({correctCounts[0]})
-              </span>
-              <span className={activePlayer === 1 ? 'text-blue-600' : 'text-slate-500'}>
-                Pemain 2: {scores[1]} ({correctCounts[1]})
-              </span>
+            <div className="flex flex-wrap items-center gap-2.5 text-xs sm:text-sm font-bold">
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  list="pg-student-roster"
+                  value={duelNames[0]}
+                  onChange={(e) => setDuelNames([e.target.value, duelNames[1]])}
+                  aria-label="Nama Pemain 1"
+                  className="w-28 sm:w-32 px-2 py-1 rounded-lg bg-white border border-slate-200 text-xs font-semibold"
+                />
+                <span className={activePlayer === 0 ? 'text-blue-600 font-mono-num' : 'text-slate-500 font-mono-num'}>
+                  {scores[0]} ({correctCounts[0]})
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  list="pg-student-roster"
+                  value={duelNames[1]}
+                  onChange={(e) => setDuelNames([duelNames[0], e.target.value])}
+                  aria-label="Nama Pemain 2"
+                  className="w-28 sm:w-32 px-2 py-1 rounded-lg bg-white border border-slate-200 text-xs font-semibold"
+                />
+                <span className={activePlayer === 1 ? 'text-blue-600 font-mono-num' : 'text-slate-500 font-mono-num'}>
+                  {scores[1]} ({correctCounts[1]})
+                </span>
+              </div>
+              {students.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const auto = pickAutoPlayerNames(students, 2, undefined, true);
+                    setDuelNames([auto[0], auto[1]]);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  Acak Siswa
+                </button>
+              )}
+              {students.length > 0 && (
+                <datalist id="pg-student-roster">
+                  {students.map((st, idx) => (
+                    <option key={`${st}-${idx}`} value={st} />
+                  ))}
+                </datalist>
+              )}
             </div>
           )}
         </div>
 
         <section className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-2">
           <div className="text-xs font-semibold text-slate-500">
-            {mode === 'duel' ? `Giliran ${activeName} · ` : ''}Soal {index + 1} · {current.subject} · {current.grade}
+            {mode === 'duel' ? `Giliran ${activeName} · ` : ''}Soal {index + 1} · {current.subject} · {current.grade} · Level {levelMeta.level} (+{levelMeta.basePoints} poin)
           </div>
           <h2 className="font-display text-xl sm:text-2xl font-bold text-[#16233B] leading-snug">
             {current.question}
@@ -265,7 +321,7 @@ export function PilihanGandaGame({
                   {pickedIndex === null
                     ? 'Waktu Habis!'
                     : pickedIndex === current.correctIndex
-                    ? 'Benar! Bonus kecepatan ditambahkan.'
+                    ? `Benar! Poin Level ${levelMeta.level} + bonus kecepatan ditambahkan.`
                     : 'Jawaban kurang tepat.'}
                 </p>
                 <p className="text-sm text-slate-600">{current.explanation}</p>

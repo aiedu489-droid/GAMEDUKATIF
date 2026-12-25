@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ResultModal } from './components/ResultModal';
-import { TeacherMenuModal } from './components/TeacherMenuModal';
+import { TeacherMenuModal, TeacherTabKey } from './components/TeacherMenuModal';
 import { TitleScreen } from './components/TitleScreen';
 import { CocokKartuGame } from './components/games/CocokKartuGame';
 import { JempolGame } from './components/games/JempolGame';
@@ -14,14 +14,30 @@ import { SusunKataGame } from './components/games/SusunKataGame';
 import { TangkapGame } from './components/games/TangkapGame';
 import { TulisUdaraGame } from './components/games/TulisUdaraGame';
 import { UlarTanggaGame } from './components/games/UlarTanggaGame';
-import { filterBySubject, GAME_CATALOG } from './data/questionBank';
-import { GameId, GameResult, QuestionBank, ScoreRecord, SubjectFilter } from './types/game';
+import { filterBySubjectAndGrade, GAME_CATALOG } from './data/questionBank';
 import {
+  CacheMetadata,
+  GameId,
+  GameResult,
+  GradeFilter,
+  QuestionBank,
+  ScoreRecord,
+  SubjectFilter,
+} from './types/game';
+import {
+  clearCustomCachedQuestions,
   clearScores,
+  clearSeenQuestionIds,
+  computeCacheMeta,
+  generateQuestionsWithGemini,
+  loadCacheMeta,
   loadPlayerProfile,
   loadQuestionBank,
   loadScores,
+  loadSeenQuestionIds,
   loadStudents,
+  markQuestionsSeen,
+  mergeGeneratedQuestions,
   resetQuestionBank,
   savePlayerProfile,
   saveQuestionBank,
@@ -46,17 +62,27 @@ export default function App() {
     hasInviteRoom ? 'multiplayer-room' : 'jempol'
   );
   const [selectedSubject, setSelectedSubject] = useState<SubjectFilter>('Semua Mapel');
+  const [selectedGrade, setSelectedGrade] = useState<GradeFilter>(
+    initialProfile.grade || 'Semua Jenjang'
+  );
   const [runKey, setRunKey] = useState(1);
 
   const [playerName, setPlayerName] = useState(initialProfile.name);
   const [classNameValue, setClassNameValue] = useState(initialProfile.className);
 
   const [bank, setBank] = useState<QuestionBank>(() => loadQuestionBank());
+  const [cacheMeta, setCacheMeta] = useState<CacheMetadata>(() =>
+    loadCacheMeta(loadQuestionBank())
+  );
+  const [seenIds, setSeenIds] = useState<Set<string>>(() => loadSeenQuestionIds());
   const [scores, setScores] = useState<ScoreRecord[]>(() => loadScores());
   const [students, setStudents] = useState<string[]>(() => loadStudents());
 
   const [lastResult, setLastResult] = useState<GameResult | null>(null);
+  const [isRefreshingQuestions, setIsRefreshingQuestions] = useState(false);
+  const [refreshError, setRefreshError] = useState('');
   const [teacherOpen, setTeacherOpen] = useState(false);
+  const [teacherTab, setTeacherTab] = useState<TeacherTabKey>('gemini');
 
   useEffect(() => {
     if (hasInviteRoom) {
@@ -67,34 +93,89 @@ export default function App() {
   const activeMeta = GAME_CATALOG.find((g) => g.id === selectedGameId) ?? GAME_CATALOG[0];
 
   const filteredTF = useMemo(
-    () => filterBySubject(bank.trueFalse, selectedSubject, 6),
-    [bank.trueFalse, selectedSubject]
+    () => filterBySubjectAndGrade(bank.trueFalse, selectedSubject, selectedGrade, 6),
+    [bank.trueFalse, selectedSubject, selectedGrade]
   );
   const filteredMC = useMemo(
-    () => filterBySubject(bank.multipleChoice, selectedSubject, 5),
-    [bank.multipleChoice, selectedSubject]
+    () => filterBySubjectAndGrade(bank.multipleChoice, selectedSubject, selectedGrade, 5),
+    [bank.multipleChoice, selectedSubject, selectedGrade]
   );
   const filteredMatch = useMemo(
-    () => filterBySubject(bank.matchPairs, selectedSubject, 6),
-    [bank.matchPairs, selectedSubject]
+    () => filterBySubjectAndGrade(bank.matchPairs, selectedSubject, selectedGrade, 6),
+    [bank.matchPairs, selectedSubject, selectedGrade]
   );
   const filteredSort = useMemo(
-    () => filterBySubject(bank.sortDecks, selectedSubject, 1),
-    [bank.sortDecks, selectedSubject]
+    () => filterBySubjectAndGrade(bank.sortDecks, selectedSubject, selectedGrade, 1),
+    [bank.sortDecks, selectedSubject, selectedGrade]
   );
   const filteredWords = useMemo(
-    () => filterBySubject(bank.wordScramble, selectedSubject, 4),
-    [bank.wordScramble, selectedSubject]
+    () => filterBySubjectAndGrade(bank.wordScramble, selectedSubject, selectedGrade, 4),
+    [bank.wordScramble, selectedSubject, selectedGrade]
   );
+
+  const activePoolIds = useMemo(() => {
+    switch (selectedGameId) {
+      case 'jempol':
+      case 'miring-kepala':
+      case 'pindah-zona':
+      case 'ular-tangga':
+        return filteredTF.map((q) => q.id);
+      case 'cocok-kartu':
+        return filteredMatch.map((q) => q.id);
+      case 'susun-kata':
+        return filteredWords.map((q) => q.id);
+      case 'kelompok':
+        return filteredSort.map((q) => q.id);
+      case 'tulis-udara':
+        return bank.traceItems.map((q) => q.id);
+      case 'multiplayer-room':
+      case 'tangkap':
+      case 'pilihan-ganda':
+      case 'roda-putar':
+      default:
+        return filteredMC.map((q) => q.id);
+    }
+  }, [
+    selectedGameId,
+    filteredTF,
+    filteredMC,
+    filteredMatch,
+    filteredWords,
+    filteredSort,
+    bank.traceItems,
+  ]);
+
+  const seenCount = useMemo(
+    () => activePoolIds.filter((id) => seenIds.has(id)).length,
+    [activePoolIds, seenIds]
+  );
+  const unseenCount = Math.max(0, activePoolIds.length - seenCount);
 
   const handleProfileChange = (name: string, cls: string) => {
     setPlayerName(name);
     setClassNameValue(cls);
-    savePlayerProfile(name, cls);
+    savePlayerProfile(name, cls, selectedGrade);
   };
+
+  const handleGradeChange = (grade: GradeFilter) => {
+    setSelectedGrade(grade);
+    savePlayerProfile(playerName, classNameValue, grade);
+  };
+
+  const handleQuestionsSeen = useCallback((ids: string[]) => {
+    if (!ids.length) return;
+    const next = markQuestionsSeen(ids);
+    setSeenIds(next);
+  }, []);
+
+  const handleClearSeenHistory = useCallback(() => {
+    const empty = clearSeenQuestionIds();
+    setSeenIds(empty);
+  }, []);
 
   const handleStartGame = () => {
     setLastResult(null);
+    setRefreshError('');
     setRunKey((k) => k + 1);
     setShellState('PLAYING');
   };
@@ -107,23 +188,33 @@ export default function App() {
       gameId: activeMeta.id,
       gameName: `${activeMeta.title} (${selectedSubject})`,
       subject: selectedSubject,
+      grade: selectedGrade,
       score: result.score,
       correctCount: result.correctCount,
       totalCount: result.totalCount,
     });
     setScores(nextScores);
     setLastResult(result);
+    setRefreshError('');
     setShellState('RESULT');
   };
 
   const handleUpdateBank = (next: QuestionBank) => {
     setBank(next);
     saveQuestionBank(next);
+    setCacheMeta(computeCacheMeta(next));
   };
 
   const handleResetBank = () => {
     const def = resetQuestionBank();
     setBank(def);
+    setCacheMeta(computeCacheMeta(def));
+  };
+
+  const handleClearCustomCache = () => {
+    const cleaned = clearCustomCachedQuestions(bank);
+    setBank(cleaned);
+    setCacheMeta(computeCacheMeta(cleaned));
   };
 
   const handleClearScores = () => {
@@ -136,6 +227,70 @@ export default function App() {
     saveStudents(next);
   };
 
+  const handleOpenTeacherMenu = (initialTab: TeacherTabKey = 'gemini') => {
+    setTeacherTab(initialTab);
+    setTeacherOpen(true);
+  };
+
+  const handleRefreshWithGemini = async () => {
+    const qType = lastResult?.questionTypeForRefresh || 'multipleChoice';
+    setIsRefreshingQuestions(true);
+    setRefreshError('');
+
+    try {
+      const excludeStatements = (() => {
+        if (qType === 'trueFalse') {
+          return bank.trueFalse
+            .filter((q) => seenIds.has(q.id))
+            .map((q) => q.statement)
+            .slice(0, 20);
+        }
+        if (qType === 'multipleChoice') {
+          return bank.multipleChoice
+            .filter((q) => seenIds.has(q.id))
+            .map((q) => q.question)
+            .slice(0, 20);
+        }
+        if (qType === 'matchPairs') {
+          return bank.matchPairs
+            .filter((q) => seenIds.has(q.id))
+            .map((q) => `${q.prompt} - ${q.match}`)
+            .slice(0, 20);
+        }
+        return bank.wordScramble
+          .filter((q) => seenIds.has(q.id))
+          .map((q) => q.word)
+          .slice(0, 20);
+      })();
+
+      const res = await generateQuestionsWithGemini({
+        questionType: qType,
+        subject: selectedSubject,
+        grade: selectedGrade,
+        difficulty: 'Berjenjang',
+        count: 8,
+        excludeStatements,
+      });
+
+      if (!res.items.length) {
+        throw new Error('Gemini belum mengembalikan soal baru. Silakan coba lagi.');
+      }
+
+      const nextBank = mergeGeneratedQuestions(bank, res.questionType, res.items, seenIds);
+      handleUpdateBank(nextBank);
+      handleClearSeenHistory();
+      setLastResult(null);
+      setRunKey((k) => k + 1);
+      setShellState('PLAYING');
+    } catch (err) {
+      setRefreshError(
+        err instanceof Error ? err.message : 'Gagal membuat soal baru dengan Gemini.'
+      );
+    } finally {
+      setIsRefreshingQuestions(false);
+    }
+  };
+
   const renderActiveGame = () => {
     const displayPlayer = playerName.trim() || 'Siswa';
     switch (selectedGameId) {
@@ -145,6 +300,8 @@ export default function App() {
             key={runKey}
             playerName={displayPlayer}
             questions={filteredTF}
+            seenIds={seenIds}
+            onQuestionsSeen={handleQuestionsSeen}
             onFinish={handleFinishGame}
             onExit={() => setShellState('TITLE')}
           />
@@ -156,7 +313,12 @@ export default function App() {
             playerName={displayPlayer}
             classNameValue={classNameValue}
             selectedSubject={selectedSubject}
+            selectedGrade={selectedGrade}
             questions={filteredMC}
+            students={students}
+            seenIds={seenIds}
+            onChangeProfile={handleProfileChange}
+            onQuestionsSeen={handleQuestionsSeen}
             onFinish={handleFinishGame}
             onExit={() => setShellState('TITLE')}
           />
@@ -166,7 +328,10 @@ export default function App() {
           <PindahZonaGame
             key={runKey}
             playerName={displayPlayer}
+            students={students}
             questions={filteredTF}
+            seenIds={seenIds}
+            onQuestionsSeen={handleQuestionsSeen}
             onFinish={handleFinishGame}
             onExit={() => setShellState('TITLE')}
           />
@@ -177,6 +342,8 @@ export default function App() {
             key={runKey}
             playerName={displayPlayer}
             questions={filteredTF}
+            seenIds={seenIds}
+            onQuestionsSeen={handleQuestionsSeen}
             onFinish={handleFinishGame}
             onExit={() => setShellState('TITLE')}
           />
@@ -187,6 +354,8 @@ export default function App() {
             key={runKey}
             playerName={displayPlayer}
             questions={filteredMC}
+            seenIds={seenIds}
+            onQuestionsSeen={handleQuestionsSeen}
             onFinish={handleFinishGame}
             onExit={() => setShellState('TITLE')}
           />
@@ -206,7 +375,10 @@ export default function App() {
           <PilihanGandaGame
             key={runKey}
             playerName={displayPlayer}
+            students={students}
             questions={filteredMC}
+            seenIds={seenIds}
+            onQuestionsSeen={handleQuestionsSeen}
             onFinish={handleFinishGame}
             onExit={() => setShellState('TITLE')}
           />
@@ -217,6 +389,8 @@ export default function App() {
             key={runKey}
             playerName={displayPlayer}
             pairs={filteredMatch}
+            seenIds={seenIds}
+            onQuestionsSeen={handleQuestionsSeen}
             onFinish={handleFinishGame}
             onExit={() => setShellState('TITLE')}
           />
@@ -237,6 +411,8 @@ export default function App() {
             key={runKey}
             playerName={displayPlayer}
             items={filteredWords}
+            seenIds={seenIds}
+            onQuestionsSeen={handleQuestionsSeen}
             onFinish={handleFinishGame}
             onExit={() => setShellState('TITLE')}
           />
@@ -248,6 +424,8 @@ export default function App() {
             playerName={displayPlayer}
             students={students}
             questions={filteredMC}
+            seenIds={seenIds}
+            onQuestionsSeen={handleQuestionsSeen}
             onFinish={handleFinishGame}
             onExit={() => setShellState('TITLE')}
           />
@@ -257,7 +435,10 @@ export default function App() {
           <UlarTanggaGame
             key={runKey}
             playerName={displayPlayer}
+            students={students}
             questions={filteredTF}
+            seenIds={seenIds}
+            onQuestionsSeen={handleQuestionsSeen}
             onFinish={handleFinishGame}
             onExit={() => setShellState('TITLE')}
           />
@@ -275,11 +456,16 @@ export default function App() {
           onSelectGame={setSelectedGameId}
           selectedSubject={selectedSubject}
           onSelectSubject={setSelectedSubject}
+          selectedGrade={selectedGrade}
+          onSelectGrade={handleGradeChange}
+          unseenCount={unseenCount}
+          seenCount={seenCount}
           playerName={playerName}
           classNameValue={classNameValue}
+          students={students}
           onChangeProfile={handleProfileChange}
           onStartGame={handleStartGame}
-          onOpenTeacherMenu={() => setTeacherOpen(true)}
+          onOpenTeacherMenu={(tab) => handleOpenTeacherMenu(tab ?? 'gemini')}
         />
       )}
 
@@ -287,11 +473,16 @@ export default function App() {
 
       {shellState === 'RESULT' && lastResult && (
         <ResultModal
-          gameTitle={`${activeMeta.title} · ${selectedSubject}`}
+          gameTitle={`${activeMeta.title} · ${selectedSubject} (${selectedGrade})`}
           playerName={playerName.trim() || 'Siswa'}
           classNameValue={classNameValue.trim()}
           result={lastResult}
           allScores={scores}
+          isRefreshingQuestions={isRefreshingQuestions}
+          refreshError={refreshError}
+          onRefreshWithGemini={
+            lastResult.questionTypeForRefresh ? handleRefreshWithGemini : undefined
+          }
           onPlayAgain={handleStartGame}
           onBackHome={() => setShellState('TITLE')}
         />
@@ -300,10 +491,17 @@ export default function App() {
       {teacherOpen && (
         <TeacherMenuModal
           bank={bank}
+          cacheMeta={cacheMeta}
+          seenIds={seenIds}
           scores={scores}
           students={students}
+          initialTab={teacherTab}
+          defaultSubject={selectedSubject}
+          defaultGrade={selectedGrade}
           onUpdateBank={handleUpdateBank}
           onResetBank={handleResetBank}
+          onClearCustomCache={handleClearCustomCache}
+          onClearSeenHistory={handleClearSeenHistory}
           onClearScores={handleClearScores}
           onUpdateStudents={handleUpdateStudents}
           onClose={() => setTeacherOpen(false)}

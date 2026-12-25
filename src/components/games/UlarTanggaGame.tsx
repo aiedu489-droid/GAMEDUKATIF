@@ -1,13 +1,17 @@
 import { Dices, Users } from 'lucide-react';
 import { useState } from 'react';
+import { buildProgressiveDeck, getLevelForIndex } from '../../data/questionBank';
 import { GameResult, TrueFalseQuestion } from '../../types/game';
 import { soundFX } from '../../utils/audio';
-import { shuffleArray } from '../../utils/storage';
+import { pickAutoPlayerNames } from '../../utils/storage';
 import { GameHud } from '../GameHud';
 
 interface UlarTanggaGameProps {
   playerName: string;
+  students?: string[];
   questions: TrueFalseQuestion[];
+  seenIds: Set<string>;
+  onQuestionsSeen: (ids: string[]) => void;
   onFinish: (result: GameResult) => void;
   onExit: () => void;
 }
@@ -36,29 +40,35 @@ function getTileCenterPercent(tile: number) {
 
 export function UlarTanggaGame({
   playerName,
+  students = [],
   questions,
+  seenIds,
+  onQuestionsSeen,
   onFinish,
   onExit,
 }: UlarTanggaGameProps) {
   const [playerCount, setPlayerCount] = useState(2);
+  const [customNames, setCustomNames] = useState<string[]>(() =>
+    pickAutoPlayerNames(students, 4, playerName, false)
+  );
   const [positions, setPositions] = useState<number[]>([1, 1, 1, 1]);
   const [turn, setTurn] = useState(0);
   const [phase, setPhase] = useState<'QUIZ' | 'CAN_ROLL' | 'TURN_FEEDBACK'>('QUIZ');
   const [diceVal, setDiceVal] = useState<number | null>(null);
   const [statusMsg, setStatusMsg] = useState('Jawab soal dengan benar untuk membuka dadu!');
-  const [deck] = useState<TrueFalseQuestion[]>(() => shuffleArray(questions));
+  const [deck] = useState<TrueFalseQuestion[]>(() =>
+    buildProgressiveDeck(questions, seenIds, Math.max(12, questions.length))
+  );
   const [qIdx, setQIdx] = useState(0);
   const [totalCorrect, setTotalCorrect] = useState(0);
   const [totalAnswered, setTotalAnswered] = useState(0);
 
-  const playerNames = [
-    playerName || 'Pemain 1',
-    'Pemain 2',
-    'Pemain 3',
-    'Pemain 4',
-  ].slice(0, playerCount);
+  const playerNames = customNames
+    .slice(0, playerCount)
+    .map((n, i) => n.trim() || `Pemain ${i + 1}`);
 
   const currentQ = deck[qIdx % deck.length];
+  const lvl = getLevelForIndex(qIdx % deck.length, deck.length);
 
   const handlePlayerCountChange = (count: number) => {
     setPlayerCount(count);
@@ -69,8 +79,17 @@ export function UlarTanggaGame({
     setStatusMsg('Jawab soal dengan benar untuk membuka dadu!');
   };
 
+  const handleRenamePlayer = (idx: number, value: string) => {
+    setCustomNames((prev) => {
+      const next = [...prev];
+      next[idx] = value;
+      return next;
+    });
+  };
+
   const handleQuizAnswer = (picked: boolean) => {
     if (phase !== 'QUIZ') return;
+    onQuestionsSeen([currentQ.id]);
     setTotalAnswered((a) => a + 1);
     if (picked === currentQ.answer) {
       soundFX.playCorrect();
@@ -119,6 +138,7 @@ export function UlarTanggaGame({
           score: totalCorrect * 10 + 50,
           correctCount: totalCorrect,
           totalCount: Math.max(1, totalAnswered),
+          questionTypeForRefresh: 'trueFalse',
           summaryNote: `${playerNames[turn]} mencapai petak 30 lebih dulu dan memenangkan permainan!`,
         });
       }, 900);
@@ -133,7 +153,6 @@ export function UlarTanggaGame({
     setStatusMsg('Jawab soal dengan benar untuk membuka dadu!');
   };
 
-  // Build visual 5 rows (top row = 30..25, bottom row = 1..6)
   const boardTiles: number[] = [];
   for (let rowTop = 0; rowTop < 5; rowTop++) {
     const rowFromBottom = 4 - rowTop;
@@ -150,12 +169,11 @@ export function UlarTanggaGame({
         playerName={playerNames[turn]}
         progressLabel={`Giliran: ${playerNames[turn]}`}
         score={totalCorrect * 10}
-        extraMetric={`Petak ${positions[turn]}/30`}
+        extraMetric={`Petak ${positions[turn]}/30 · Lv.${lvl.level}`}
         onExit={onExit}
       />
 
       <main className="w-full max-w-6xl mx-auto px-4 flex-1 grid grid-cols-1 lg:grid-cols-12 gap-5 items-start py-2">
-        {/* Left: 30-Tile Board with SVG Snakes & Ladders */}
         <section className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-3 sm:p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-600">
@@ -176,9 +194,9 @@ export function UlarTanggaGame({
                 </button>
               ))}
             </div>
-            <div className="flex items-center gap-3 text-xs font-semibold">
+            <div className="flex flex-wrap items-center gap-3 text-xs font-semibold">
               {playerNames.map((name, i) => (
-                <span key={name} className="inline-flex items-center gap-1.5 text-slate-700">
+                <span key={i} className="inline-flex items-center gap-1.5 text-slate-700">
                   <span
                     className="w-3 h-3 rounded-full inline-block"
                     style={{ backgroundColor: PAWN_COLORS[i] }}
@@ -236,7 +254,6 @@ export function UlarTanggaGame({
               })}
             </div>
 
-            {/* SVG Overlay for Ladders (green) & Snakes (red) */}
             <svg
               viewBox="0 0 100 100"
               preserveAspectRatio="none"
@@ -282,81 +299,125 @@ export function UlarTanggaGame({
           </p>
         </section>
 
-        {/* Right: Quiz Gate & Dice Controls */}
-        <section className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <span className="font-display font-bold text-base text-[#16233B]">
-              Giliran: {playerNames[turn]}
-            </span>
-            <span
-              className="w-4 h-4 rounded-full"
-              style={{ backgroundColor: PAWN_COLORS[turn] }}
-            />
+        <section className="lg:col-span-5 space-y-4">
+          {/* Editable player names */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-slate-500">Nama Pemain</div>
+              {students.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setCustomNames(pickAutoPlayerNames(students, 4, undefined, true))}
+                  className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  Acak dari Daftar Siswa
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {Array.from({ length: playerCount }).map((_, idx) => (
+                <div key={idx} className="flex items-center gap-1.5">
+                  <span
+                    className="w-3 h-3 rounded-full shrink-0"
+                    style={{ backgroundColor: PAWN_COLORS[idx] }}
+                  />
+                  <input
+                    type="text"
+                    list="ut-student-roster"
+                    value={customNames[idx]}
+                    onChange={(e) => handleRenamePlayer(idx, e.target.value)}
+                    placeholder={`Pemain ${idx + 1}`}
+                    className="w-full min-h-[36px] px-2.5 rounded-lg bg-[#F4F7FB] border border-slate-200 text-xs font-semibold"
+                  />
+                </div>
+              ))}
+            </div>
+            {students.length > 0 && (
+              <datalist id="ut-student-roster">
+                {students.map((st, idx) => (
+                  <option key={`${st}-${idx}`} value={st} />
+                ))}
+              </datalist>
+            )}
           </div>
 
-          <p className="text-sm font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-xl p-3">
-            {statusMsg}
-          </p>
-
-          {phase === 'QUIZ' && (
-            <div className="space-y-4">
-              <div className="p-4 rounded-xl bg-[#F4F7FB] border border-slate-200 space-y-1.5">
-                <div className="text-xs font-semibold text-slate-500">{currentQ.subject}</div>
-                <p className="font-display font-bold text-base sm:text-lg text-[#16233B]">
-                  {currentQ.statement}
-                </p>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  onClick={() => handleQuizAnswer(true)}
-                  className="min-h-[56px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-display font-bold text-base cursor-pointer"
-                >
-                  BENAR
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleQuizAnswer(false)}
-                  className="min-h-[56px] rounded-xl bg-red-600 hover:bg-red-700 text-white font-display font-bold text-base cursor-pointer"
-                >
-                  SALAH
-                </button>
-              </div>
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <span className="font-display font-bold text-base text-[#16233B]">
+                Giliran: {playerNames[turn]}
+              </span>
+              <span
+                className="w-4 h-4 rounded-full"
+                style={{ backgroundColor: PAWN_COLORS[turn] }}
+              />
             </div>
-          )}
 
-          {phase === 'CAN_ROLL' && (
-            <div className="py-4 text-center space-y-3">
-              <button
-                type="button"
-                onClick={handleRollDice}
-                className="w-full min-h-[60px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-display font-bold text-lg inline-flex items-center justify-center gap-2.5 cursor-pointer"
-              >
-                <Dices className="w-6 h-6" />
-                <span>Lempar Dadu!</span>
-              </button>
-            </div>
-          )}
+            <p className="text-sm font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-xl p-3">
+              {statusMsg}
+            </p>
 
-          {phase === 'TURN_FEEDBACK' && positions[turn] < BOARD_SIZE && (
-            <div className="space-y-4">
-              {diceVal !== null && (
-                <div className="py-3 text-center bg-[#F4F7FB] rounded-xl border border-slate-200">
-                  <span className="text-xs text-slate-500 block">Angka Dadu</span>
-                  <span className="font-mono-num text-4xl font-extrabold text-[#16233B]">
-                    {diceVal}
-                  </span>
+            {phase === 'QUIZ' && (
+              <div className="space-y-4">
+                <div className="p-4 rounded-xl bg-[#F4F7FB] border border-slate-200 space-y-1.5">
+                  <div className="text-xs font-semibold text-slate-500">
+                    {currentQ.subject} · {currentQ.grade} · Level {lvl.level} ({lvl.label})
+                  </div>
+                  <p className="font-display font-bold text-base sm:text-lg text-[#16233B]">
+                    {currentQ.statement}
+                  </p>
                 </div>
-              )}
-              <button
-                type="button"
-                onClick={handleNextTurn}
-                className="w-full min-h-[52px] rounded-xl bg-[#16233B] hover:bg-slate-800 text-white font-display font-bold text-base cursor-pointer"
-              >
-                Lanjut ke {playerNames[(turn + 1) % playerCount]}
-              </button>
-            </div>
-          )}
+                <div className="grid grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => handleQuizAnswer(true)}
+                    className="min-h-[56px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-display font-bold text-base cursor-pointer"
+                  >
+                    BENAR
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleQuizAnswer(false)}
+                    className="min-h-[56px] rounded-xl bg-red-600 hover:bg-red-700 text-white font-display font-bold text-base cursor-pointer"
+                  >
+                    SALAH
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {phase === 'CAN_ROLL' && (
+              <div className="py-4 text-center space-y-3">
+                <button
+                  type="button"
+                  onClick={handleRollDice}
+                  className="w-full min-h-[60px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-display font-bold text-lg inline-flex items-center justify-center gap-2.5 cursor-pointer"
+                >
+                  <Dices className="w-6 h-6" />
+                  <span>Lempar Dadu!</span>
+                </button>
+              </div>
+            )}
+
+            {phase === 'TURN_FEEDBACK' && positions[turn] < BOARD_SIZE && (
+              <div className="space-y-4">
+                {diceVal !== null && (
+                  <div className="py-3 text-center bg-[#F4F7FB] rounded-xl border border-slate-200">
+                    <span className="text-xs text-slate-500 block">Angka Dadu</span>
+                    <span className="font-mono-num text-4xl font-extrabold text-[#16233B]">
+                      {diceVal}
+                    </span>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={handleNextTurn}
+                  className="w-full min-h-[52px] rounded-xl bg-[#16233B] hover:bg-slate-800 text-white font-display font-bold text-base cursor-pointer"
+                >
+                  Lanjut ke {playerNames[(turn + 1) % playerCount]}
+                </button>
+              </div>
+            )}
+          </div>
         </section>
       </main>
     </div>

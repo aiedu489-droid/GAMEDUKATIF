@@ -1,4 +1,4 @@
-import { Download, Home, RotateCcw } from 'lucide-react';
+import { Download, Home, Loader2, RotateCcw, Sparkles } from 'lucide-react';
 import { GameResult, ScoreRecord } from '../types/game';
 import { downloadScoresCSV } from '../utils/storage';
 
@@ -8,6 +8,9 @@ interface ResultModalProps {
   classNameValue: string;
   result: GameResult;
   allScores: ScoreRecord[];
+  isRefreshingQuestions?: boolean;
+  refreshError?: string;
+  onRefreshWithGemini?: () => void;
   onPlayAgain: () => void;
   onBackHome: () => void;
 }
@@ -18,6 +21,9 @@ export function ResultModal({
   classNameValue,
   result,
   allScores,
+  isRefreshingQuestions = false,
+  refreshError = '',
+  onRefreshWithGemini,
   onPlayAgain,
   onBackHome,
 }: ResultModalProps) {
@@ -26,7 +32,7 @@ export function ResultModal({
 
   return (
     <div className="fixed inset-0 z-50 bg-[#16233B]/70 flex items-center justify-center p-4">
-      <div className="w-full max-w-lg bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6">
+      <div className="w-full max-w-lg bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-5">
         <div className="flex items-center gap-4">
           <img
             src="/src/assets/images/mascot_trophy_emblem_1795612530237.jpg"
@@ -77,11 +83,39 @@ export function ResultModal({
           <p className="text-sm text-slate-600 text-center">{result.summaryNote}</p>
         )}
 
+        {refreshError && (
+          <p className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl p-3 text-center">
+            {refreshError}
+          </p>
+        )}
+
+        {onRefreshWithGemini && (
+          <button
+            type="button"
+            disabled={isRefreshingQuestions}
+            onClick={onRefreshWithGemini}
+            className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-[#16233B] hover:bg-slate-800 disabled:opacity-60 text-white font-display font-bold text-sm inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+          >
+            {isRefreshingQuestions ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Mengganti soal dengan soal baru dari Gemini...</span>
+              </>
+            ) : (
+              <>
+                <Sparkles className="w-4 h-4 text-amber-300" />
+                <span>Ganti Soal Selesai dengan Soal Baru (Gemini)</span>
+              </>
+            )}
+          </button>
+        )}
+
         <div className="flex flex-col sm:flex-row gap-3">
           <button
             type="button"
+            disabled={isRefreshingQuestions}
             onClick={onPlayAgain}
-            className="flex-1 min-h-[48px] px-4 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-display font-bold text-sm inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
+            className="flex-1 min-h-[48px] px-4 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-display font-bold text-sm inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
           >
             <RotateCcw className="w-4 h-4" />
             <span>Main Lagi</span>
