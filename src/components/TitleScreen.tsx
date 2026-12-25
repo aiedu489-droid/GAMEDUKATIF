@@ -13,11 +13,16 @@ interface TitleScreenProps {
   onSelectGrade: (grade: GradeFilter) => void;
   unseenCount: number;
   seenCount: number;
+  autoGeminiEnabled: boolean;
+  onToggleAutoGemini: (enabled: boolean) => void;
+  autoGeminiNote: string;
+  nextDifficultyLabel: string;
   playerName: string;
   classNameValue: string;
   students: string[];
   onChangeProfile: (name: string, className: string) => void;
   onStartGame: () => void;
+  onJoinByCode: (code: string) => void;
   onOpenTeacherMenu: (initialTab?: 'gemini' | 'soal') => void;
 }
 
@@ -30,14 +35,20 @@ export function TitleScreen({
   onSelectGrade,
   unseenCount,
   seenCount,
+  autoGeminiEnabled,
+  onToggleAutoGemini,
+  autoGeminiNote,
+  nextDifficultyLabel,
   playerName,
   classNameValue,
   students,
   onChangeProfile,
   onStartGame,
+  onJoinByCode,
   onOpenTeacherMenu,
 }: TitleScreenProps) {
   const [muted, setMuted] = useState(soundFX.isMuted());
+  const [inviteCode, setInviteCode] = useState('');
   const activeGame: GameMeta =
     GAME_CATALOG.find((g) => g.id === selectedGameId) ?? GAME_CATALOG[0];
 
@@ -197,13 +208,34 @@ export function TitleScreen({
               ))}
             </ul>
 
-            <div className="text-xs text-slate-600 pt-1 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-              <span>
-                <span>{unseenCount} soal baru tersedia</span>
-                <span className="mx-1.5" aria-hidden="true">·</span>
-                <span>{seenCount} sudah dikerjakan</span>
-              </span>
-              <span className="font-semibold text-blue-600">Level naik bertahap (Lv.1 → Lv.3)</span>
+            <div className="text-xs text-slate-600 pt-2 border-t border-slate-100 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  <strong className="text-[#16233B]">{unseenCount}</strong> soal baru
+                  <span className="mx-1.5" aria-hidden="true">·</span>
+                  <span>{seenCount} sudah dikerjakan</span>
+                </span>
+                <span className="font-semibold text-blue-600">
+                  Target: {nextDifficultyLabel}
+                </span>
+              </div>
+              <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
+                <span className="text-xs font-medium text-slate-700 inline-flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                  <span>Otomatis buat soal lebih sulit (Gemini)</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={autoGeminiEnabled}
+                  onChange={(e) => onToggleAutoGemini(e.target.checked)}
+                  className="w-4 h-4 accent-blue-600 cursor-pointer"
+                />
+              </label>
+              {autoGeminiNote && (
+                <p className="text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-100 rounded-lg px-2.5 py-1.5">
+                  {autoGeminiNote}
+                </p>
+              )}
             </div>
 
             {/* Player Name & Class */}
@@ -252,6 +284,45 @@ export function TitleScreen({
               <Play className="w-5 h-5 fill-current" />
               <span>Mulai Bermain</span>
             </button>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const clean = inviteCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+                if (clean.length >= 4) {
+                  onJoinByCode(clean);
+                }
+              }}
+              className="pt-2.5 border-t border-slate-100 space-y-1.5"
+            >
+              <label
+                htmlFor="quick-join-code"
+                className="block text-xs font-semibold text-slate-600"
+              >
+                Punya kode undangan dari perangkat lain?
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="quick-join-code"
+                  type="text"
+                  maxLength={6}
+                  value={inviteCode}
+                  onChange={(e) =>
+                    setInviteCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))
+                  }
+                  placeholder="MASUKKAN KODE (CONTOH: KLS482)"
+                  className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[#F4F7FB] border border-slate-200 font-mono-num text-sm font-bold tracking-widest uppercase text-[#16233B] placeholder:tracking-normal placeholder:font-sans placeholder:font-medium placeholder:text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={inviteCode.trim().length < 4}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#16233B] hover:bg-slate-800 disabled:opacity-45 text-white font-display font-bold text-sm inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Users className="w-4 h-4" />
+                  <span>Gabung</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
 

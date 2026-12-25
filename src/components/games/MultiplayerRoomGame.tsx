@@ -1,10 +1,18 @@
-import { Check, Copy, Crown, Play, Users, Wifi, WifiOff } from 'lucide-react';
+import { Check, Copy, Crown, Loader2, Play, Share2, Sparkles, Users, Wifi, WifiOff } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { buildProgressiveDeck } from '../../data/questionBank';
-import { GameResult, GradeFilter, MultipleChoiceQuestion, SubjectFilter } from '../../types/game';
+import {
+  GameResult,
+  GradeFilter,
+  MultipleChoiceQuestion,
+  SubjectFilter,
+  TrueFalseQuestion,
+} from '../../types/game';
 import { soundFX } from '../../utils/audio';
-import { pickAutoPlayerNames } from '../../utils/storage';
+import { generateQuestionsWithGemini, pickAutoPlayerNames } from '../../utils/storage';
 import { GameHud } from '../GameHud';
+
+type RoomMode = 'multipleChoice' | 'trueFalse';
 
 interface MultiplayerRoomGameProps {
   playerName: string;
@@ -12,8 +20,10 @@ interface MultiplayerRoomGameProps {
   selectedSubject: SubjectFilter;
   selectedGrade: GradeFilter;
   questions: MultipleChoiceQuestion[];
+  trueFalseQuestions?: TrueFalseQuestion[];
   students?: string[];
   seenIds: Set<string>;
+  initialJoinCode?: string;
   onChangeProfile: (name: string, className: string) => void;
   onQuestionsSeen: (ids: string[]) => void;
   onFinish: (result: GameResult) => void;
@@ -35,6 +45,7 @@ interface RoomPlayerView {
 interface RoomStateView {
   code: string;
   hostId: string;
+  mode: RoomMode;
   subject: string;
   grade: string;
   phase: 'LOBBY' | 'QUESTION' | 'REVEAL' | 'FINISHED';
@@ -48,7 +59,7 @@ interface RoomStateView {
   currentQuestion: {
     id: string;
     question: string;
-    options: [string, string, string, string];
+    options: string[];
     subject: string;
     grade?: string;
     difficulty?: string;
@@ -76,8 +87,10 @@ export function MultiplayerRoomGame({
   selectedSubject,
   selectedGrade,
   questions,
+  trueFalseQuestions = [],
   students = [],
   seenIds,
+  initialJoinCode = '',
   onChangeProfile,
   onQuestionsSeen,
   onFinish,
@@ -85,12 +98,16 @@ export function MultiplayerRoomGame({
 }: MultiplayerRoomGameProps) {
   const playerId = useMemo(() => getOrCreatePlayerId(), []);
   const urlRoom = useMemo(() => {
+    const cleanProp = initialJoinCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (cleanProp) return cleanProp;
     try {
-      return new URLSearchParams(window.location.search).get('room')?.toUpperCase() || '';
+      return (new URLSearchParams(window.location.search).get('room') || '')
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '');
     } catch {
       return '';
     }
-  }, []);
+  }, [initialJoinCode]);
 
   const [localName, setLocalName] = useState(() => {
     const trimmed = playerName.trim();
@@ -99,18 +116,29 @@ export function MultiplayerRoomGame({
   });
   const [localClass, setLocalClass] = useState(classNameValue);
   const [joinCode, setJoinCode] = useState(urlRoom);
+  const [roomMode, setRoomMode] = useState<RoomMode>('multipleChoice');
   const [wsConnected, setWsConnected] = useState(false);
   const [room, setRoom] = useState<RoomStateView | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [joining, setJoining] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [localPick, setLocalPick] = useState<number | null>(null);
   const [timeLeft, setTimeLeft] = useState(15);
-  const [questionCount, setQuestionCount] = useState<5 | 10>(10);
+  const [questionCount, setQuestionCount] = useState<5 | 10 | 15>(10);
+  const [generatingHarder, setGeneratingHarder] = useState(false);
   const [renameSaved, setRenameSaved] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const roomRef = useRef<RoomStateView | null>(null);
   roomRef.current = room;
+  const localNameRef = useRef(localName);
+  localNameRef.current = localName;
+  const localClassRef = useRef(localClass);
+  localClassRef.current = localClass;
+  const onQuestionsSeenRef = useRef(onQuestionsSeen);
+  onQuestionsSeenRef.current = onQuestionsSeen;
+  const autoJoinedRef = useRef(false);
   const lastPhaseRef = useRef<string>('');
   const lastQIdxRef = useRef<number>(-1);
 
@@ -135,14 +163,26 @@ export function MultiplayerRoomGame({
       ws.onopen = () => {
         setWsConnected(true);
         setErrorMsg('');
-        if (roomRef.current?.code) {
+        const activeCode = roomRef.current?.code;
+        if (activeCode) {
           ws.send(
             JSON.stringify({
               type: 'room:join',
-              roomCode: roomRef.current.code,
+              roomCode: activeCode,
               playerId,
-              playerName: localName.trim() || 'Siswa',
-              className: localClass.trim(),
+              playerName: localNameRef.current.trim() || 'Siswa',
+              className: localClassRef.current.trim(),
+            })
+          );
+        } else if (urlRoom && !autoJoinedRef.current) {
+          autoJoinedRef.current = true;
+          ws.send(
+            JSON.stringify({
+              type: 'room:join',
+              roomCode: urlRoom,
+              playerId,
+              playerName: localNameRef.current.trim() || 'Siswa',
+              className: localClassRef.current.trim(),
             })
           );
         }
@@ -152,9 +192,11 @@ export function MultiplayerRoomGame({
         try {
           const msg = JSON.parse(String(event.data));
           if (msg.type === 'room:error') {
+            setJoining(false);
             setErrorMsg(msg.message || 'Terjadi kesalahan room.');
           } else if (msg.type === 'room:state') {
             const nextState = msg.state as RoomStateView;
+            setJoining(false);
             setRoom(nextState);
             setErrorMsg('');
 
@@ -166,7 +208,7 @@ export function MultiplayerRoomGame({
             }
             if (nextState.phase === 'REVEAL' && lastPhaseRef.current !== 'REVEAL') {
               if (nextState.currentQuestion?.id) {
-                onQuestionsSeen([nextState.currentQuestion.id]);
+                onQuestionsSeenRef.current([nextState.currentQuestion.id]);
               }
               const me = nextState.players.find((p) => p.id === playerId);
               if (me && me.lastPoints > 0) soundFX.playCorrect();
@@ -198,7 +240,7 @@ export function MultiplayerRoomGame({
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [localClass, localName, onQuestionsSeen, playerId]);
+  }, [playerId, urlRoom]);
 
   useEffect(() => {
     if (!room || room.phase !== 'QUESTION') return;
@@ -234,7 +276,20 @@ export function MultiplayerRoomGame({
   };
 
   const handleCreateRoom = () => {
-    const deck = buildProgressiveDeck(questions, seenIds, questionCount);
+    const canTF = roomMode === 'trueFalse' && trueFalseQuestions.length > 0;
+    const payloadQuestions = canTF
+      ? buildProgressiveDeck(trueFalseQuestions, seenIds, questionCount).map((q) => ({
+          id: q.id,
+          question: q.statement,
+          options: ['BENAR', 'SALAH'],
+          correctIndex: q.answer ? 0 : 1,
+          explanation: q.explanation,
+          subject: q.subject,
+          grade: q.grade,
+          difficulty: q.difficulty,
+        }))
+      : buildProgressiveDeck(questions, seenIds, questionCount);
+
     sendPayload({
       type: 'room:create',
       playerId,
@@ -242,15 +297,33 @@ export function MultiplayerRoomGame({
       className: localClass.trim(),
       subject: selectedSubject,
       grade: selectedGrade,
-      questions: deck,
+      mode: canTF ? 'trueFalse' : 'multipleChoice',
+      questions: payloadQuestions,
     });
   };
 
-  const handleJoinRoom = (e: React.FormEvent) => {
+  const handleJoinRoom = async (e: React.FormEvent) => {
     e.preventDefault();
-    const clean = joinCode.trim().toUpperCase();
-    if (!clean) return;
+    const clean = joinCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (clean.length < 4) return;
+    setJoining(true);
+    setErrorMsg('');
     onChangeProfile(localName.trim(), localClass.trim());
+
+    try {
+      const checkRes = await fetch(`/api/rooms/${encodeURIComponent(clean)}`);
+      if (!checkRes.ok) {
+        const data = (await checkRes.json().catch(() => ({}))) as { error?: string };
+        setErrorMsg(
+          data.error || `Room "${clean}" tidak ditemukan. Periksa kembali kode undangan dari host.`
+        );
+        setJoining(false);
+        return;
+      }
+    } catch {
+      // Proceed via WebSocket if REST check fails transiently
+    }
+
     sendPayload({
       type: 'room:join',
       roomCode: clean,
@@ -271,16 +344,94 @@ export function MultiplayerRoomGame({
     });
   };
 
-  const handleCopyInvite = async () => {
+  const getInviteUrl = () => {
+    if (!room) return '';
+    return `${window.location.origin}${window.location.pathname}?room=${room.code}`;
+  };
+
+  const handleCopyCodeOnly = async () => {
     if (!room) return;
-    const link = `${window.location.origin}${window.location.pathname}?room=${room.code}`;
     try {
-      await navigator.clipboard.writeText(link);
+      await navigator.clipboard.writeText(room.code);
       setCopiedCode(true);
       setTimeout(() => setCopiedCode(false), 2000);
     } catch {
       // ignore
     }
+  };
+
+  const handleCopyInviteLink = async () => {
+    if (!room) return;
+    try {
+      await navigator.clipboard.writeText(getInviteUrl());
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2000);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleShareInvite = async () => {
+    if (!room) return;
+    const url = getInviteUrl();
+    const shareData = {
+      title: `Gabung Room Kuis ${room.code}`,
+      text: `Ayo main kuis ${room.subject} (${room.grade}) di CerdasGerak! Masukkan kode undangan: ${room.code}`,
+      url,
+    };
+    if (typeof navigator !== 'undefined' && navigator.share) {
+      try {
+        await navigator.share(shareData);
+        return;
+      } catch {
+        // user canceled or unsupported, fall back to copy
+      }
+    }
+    handleCopyInviteLink();
+  };
+
+  const handleHostGenerateHarder = async () => {
+    if (!room || !isHost || generatingHarder) return;
+    setGeneratingHarder(true);
+    setErrorMsg('');
+    try {
+      const qType = room.mode === 'trueFalse' ? 'trueFalse' : 'multipleChoice';
+      const { items } = await generateQuestionsWithGemini({
+        questionType: qType,
+        subject: room.subject,
+        grade: room.grade,
+        difficulty: 'Ekstra Sulit',
+        count: Math.max(8, questionCount),
+      });
+      if (!items.length) throw new Error('Gemini belum mengembalikan soal baru.');
+      const mapped =
+        qType === 'trueFalse'
+          ? (items as TrueFalseQuestion[]).map((q) => ({
+              id: q.id,
+              question: q.statement,
+              options: ['BENAR', 'SALAH'],
+              correctIndex: q.answer ? 0 : 1,
+              explanation: q.explanation,
+              subject: q.subject,
+              grade: q.grade,
+              difficulty: q.difficulty,
+            }))
+          : (items as MultipleChoiceQuestion[]);
+      sendPayload({ type: 'questions:replace', questions: mapped });
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Gagal membuat soal lebih sulit dari Gemini.'
+      );
+    } finally {
+      setGeneratingHarder(false);
+    }
+  };
+
+  const handleLeaveAndExit = () => {
+    if (roomRef.current?.code) {
+      sendPayload({ type: 'room:leave' });
+    }
+    onExit();
   };
 
   const me = room?.players.find((p) => p.id === playerId);
@@ -307,7 +458,7 @@ export function MultiplayerRoomGame({
             ? 'Terhubung'
             : 'Menyambung...'
         }
-        onExit={onExit}
+        onExit={handleLeaveAndExit}
       />
 
       <main className="w-full max-w-5xl mx-auto px-4 flex-1 flex flex-col justify-center gap-4 py-2">
@@ -408,25 +559,59 @@ export function MultiplayerRoomGame({
                     Ruang kuis untuk <strong>{selectedSubject}</strong> ({selectedGrade}). Level soal otomatis naik dari Mudah ke Sulit.
                   </p>
 
-                  <div className="pt-2">
-                    <label className="block text-xs font-semibold text-slate-500 mb-1.5">
-                      Jumlah Soal Pertandingan
-                    </label>
-                    <div className="flex gap-2">
-                      {([5, 10] as const).map((cnt) => (
-                        <button
-                          key={cnt}
-                          type="button"
-                          onClick={() => setQuestionCount(cnt)}
-                          className={`flex-1 min-h-[42px] rounded-xl border text-sm font-bold cursor-pointer ${
-                            questionCount === cnt
-                              ? 'bg-[#16233B] border-[#16233B] text-white'
-                              : 'bg-[#F4F7FB] border-slate-200 text-slate-700'
-                          }`}
-                        >
-                          {cnt} Soal
-                        </button>
-                      ))}
+                  <div className="pt-2 space-y-3">
+                    {trueFalseQuestions.length > 0 && (
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-500 mb-1.5">
+                          Jenis Permainan
+                        </label>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setRoomMode('multipleChoice')}
+                            className={`min-h-[40px] px-2 rounded-xl border text-xs font-bold cursor-pointer ${
+                              roomMode === 'multipleChoice'
+                                ? 'bg-blue-600 border-blue-600 text-white'
+                                : 'bg-[#F4F7FB] border-slate-200 text-slate-700'
+                            }`}
+                          >
+                            Pilihan Ganda (A–D)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRoomMode('trueFalse')}
+                            className={`min-h-[40px] px-2 rounded-xl border text-xs font-bold cursor-pointer ${
+                              roomMode === 'trueFalse'
+                                ? 'bg-emerald-600 border-emerald-600 text-white'
+                                : 'bg-[#F4F7FB] border-slate-200 text-slate-700'
+                            }`}
+                          >
+                            Benar / Salah
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-500 mb-1.5">
+                        Jumlah Soal Pertandingan
+                      </label>
+                      <div className="flex gap-2">
+                        {([5, 10, 15] as const).map((cnt) => (
+                          <button
+                            key={cnt}
+                            type="button"
+                            onClick={() => setQuestionCount(cnt)}
+                            className={`flex-1 min-h-[42px] rounded-xl border text-sm font-bold cursor-pointer ${
+                              questionCount === cnt
+                                ? 'bg-[#16233B] border-[#16233B] text-white'
+                                : 'bg-[#F4F7FB] border-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {cnt} Soal
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -447,7 +632,7 @@ export function MultiplayerRoomGame({
                     Gabung ke Room (Peserta)
                   </h2>
                   <p className="text-sm text-slate-600">
-                    Masukkan 6 karakter kode room dari guru atau teman Anda untuk ikut bermain bersama.
+                    Masukkan 6 karakter kode undangan dari HP/laptop host untuk langsung terhubung ke permainan yang sama.
                   </p>
                 </div>
 
@@ -456,16 +641,18 @@ export function MultiplayerRoomGame({
                     type="text"
                     maxLength={6}
                     value={joinCode}
-                    onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                    onChange={(e) =>
+                      setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))
+                    }
                     placeholder="KODE ROOM (CONTOH: KLS482)"
                     className="w-full min-h-[52px] px-4 rounded-xl bg-[#F4F7FB] border border-slate-300 font-mono-num text-center text-xl font-bold tracking-widest uppercase focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
                   <button
                     type="submit"
-                    disabled={!wsConnected || joinCode.trim().length < 4}
+                    disabled={!wsConnected || joining || joinCode.trim().length < 4}
                     className="w-full min-h-[52px] rounded-xl bg-[#16233B] hover:bg-slate-800 disabled:opacity-50 text-white font-display font-bold text-base cursor-pointer"
                   >
-                    Masuk Room sebagai {effectiveName}
+                    {joining ? 'Menghubungkan ke Room...' : `Masuk Room sebagai ${effectiveName}`}
                   </button>
                 </form>
               </section>
@@ -477,17 +664,17 @@ export function MultiplayerRoomGame({
         {room && room.phase === 'LOBBY' && (
           <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
-              <div>
+              <div className="space-y-2">
                 <p className="text-xs font-semibold text-slate-500">
-                  {room.subject} · {room.grade} · {room.totalQuestions} Soal Berjenjang
+                  {room.mode === 'trueFalse' ? 'Benar / Salah' : 'Pilihan Ganda A–D'} · {room.subject} · {room.grade} · {room.totalQuestions} Soal Berjenjang
                 </p>
-                <div className="flex items-center gap-3 mt-1">
-                  <span className="font-mono-num text-3xl sm:text-4xl font-extrabold tracking-widest text-blue-600">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="font-mono-num text-3xl sm:text-4xl font-extrabold tracking-widest text-blue-600 bg-blue-50 border border-blue-200 px-4 py-1.5 rounded-xl">
                     {room.code}
                   </span>
                   <button
                     type="button"
-                    onClick={handleCopyInvite}
+                    onClick={handleCopyCodeOnly}
                     className="px-3 py-2 min-h-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     {copiedCode ? (
@@ -495,9 +682,32 @@ export function MultiplayerRoomGame({
                     ) : (
                       <Copy className="w-4 h-4" />
                     )}
-                    <span>{copiedCode ? 'Link Tersalin' : 'Salin Link Gabung'}</span>
+                    <span>{copiedCode ? 'Kode Tersalin' : 'Salin Kode'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyInviteLink}
+                    className="px-3 py-2 min-h-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedLink ? (
+                      <Check className="w-4 h-4 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-4 h-4" />
+                    )}
+                    <span>{copiedLink ? 'Link Tersalin' : 'Salin Link'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleShareInvite}
+                    className="px-3 py-2 min-h-[40px] rounded-xl bg-[#16233B] hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Share2 className="w-4 h-4" />
+                    <span>Bagikan</span>
                   </button>
                 </div>
+                <p className="text-xs text-slate-600">
+                  Minta peserta membuka aplikasi ini di HP atau laptop lain lalu masukkan kode <strong>{room.code}</strong> pada halaman utama.
+                </p>
               </div>
 
               {isHost ? (
@@ -554,12 +764,20 @@ export function MultiplayerRoomGame({
                     key={p.id}
                     className="p-3 rounded-xl bg-[#F4F7FB] border border-slate-200 flex items-center justify-between gap-2"
                   >
-                    <div className="min-w-0">
-                      <div className="font-semibold text-sm text-[#16233B] truncate">
-                        {p.name}
-                      </div>
-                      <div className="text-[11px] text-slate-500 truncate">
-                        {p.className || 'Peserta'}
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          p.connected ? 'bg-emerald-500' : 'bg-slate-300'
+                        }`}
+                        title={p.connected ? 'Terhubung' : 'Terputus'}
+                      />
+                      <div className="min-w-0">
+                        <div className="font-semibold text-sm text-[#16233B] truncate">
+                          {p.name}
+                        </div>
+                        <div className="text-[11px] text-slate-500 truncate">
+                          {p.className || (p.id === room.hostId ? 'Host' : 'Peserta')}
+                        </div>
                       </div>
                     </div>
                     {p.id === room.hostId && (
@@ -587,13 +805,18 @@ export function MultiplayerRoomGame({
 
               <section className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {room.currentQuestion.options.map((opt, idx) => {
-                  const letter = ['A', 'B', 'C', 'D'][idx];
+                  const isTwoOpt = room.currentQuestion!.options.length === 2;
+                  const letter = isTwoOpt ? (idx === 0 ? 'B' : 'S') : ['A', 'B', 'C', 'D'][idx];
                   const isReveal = room.phase === 'REVEAL';
                   const isCorrect = isReveal && idx === room.currentQuestion?.correctIndex;
                   const isPicked = localPick === idx || me?.lastPick === idx;
 
                   let cls =
-                    'bg-white border-slate-200 text-[#16233B] hover:border-blue-500 hover:bg-blue-50/40';
+                    isTwoOpt && idx === 0
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900 hover:bg-emerald-100'
+                      : isTwoOpt && idx === 1
+                      ? 'bg-red-50 border-red-300 text-red-900 hover:bg-red-100'
+                      : 'bg-white border-slate-200 text-[#16233B] hover:border-blue-500 hover:bg-blue-50/40';
                   if (!isReveal && isPicked) {
                     cls = 'bg-blue-600 border-blue-600 text-white';
                   } else if (isReveal) {
@@ -604,13 +827,13 @@ export function MultiplayerRoomGame({
 
                   return (
                     <button
-                      key={letter}
+                      key={`${letter}-${idx}`}
                       type="button"
                       disabled={room.phase !== 'QUESTION' || localPick !== null}
                       onClick={() => handleSubmitPick(idx)}
-                      className={`min-h-[68px] p-4 rounded-2xl border-2 text-left flex items-center gap-3 transition-colors cursor-pointer ${cls}`}
+                      className={`min-h-[76px] p-4 rounded-2xl border-2 text-left flex items-center gap-3 transition-colors cursor-pointer ${cls}`}
                     >
-                      <span className="w-9 h-9 rounded-xl bg-slate-100 text-[#16233B] font-display font-bold text-sm inline-flex items-center justify-center shrink-0">
+                      <span className="w-9 h-9 rounded-xl bg-white/90 text-[#16233B] font-display font-bold text-sm inline-flex items-center justify-center shrink-0 border border-slate-200/70">
                         {letter}
                       </span>
                       <span className="font-semibold text-sm sm:text-base">{opt}</span>
@@ -744,13 +967,28 @@ export function MultiplayerRoomGame({
 
             <div className="flex flex-col sm:flex-row gap-3">
               {isHost && (
-                <button
-                  type="button"
-                  onClick={() => sendPayload({ type: 'game:restart' })}
-                  className="flex-1 min-h-[48px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-display font-bold text-sm cursor-pointer"
-                >
-                  Main Lagi (Room Sama)
-                </button>
+                <>
+                  <button
+                    type="button"
+                    disabled={generatingHarder}
+                    onClick={handleHostGenerateHarder}
+                    className="flex-1 min-h-[48px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-display font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    {generatingHarder ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-4 h-4" />
+                    )}
+                    <span>{generatingHarder ? 'Membuat Soal...' : 'Ronde Lebih Sulit (Gemini)'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => sendPayload({ type: 'game:restart' })}
+                    className="flex-1 min-h-[48px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-display font-bold text-sm cursor-pointer"
+                  >
+                    Main Lagi (Room Sama)
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -759,7 +997,7 @@ export function MultiplayerRoomGame({
                     score: me?.score ?? 0,
                     correctCount: me?.correctCount ?? 0,
                     totalCount: room.totalQuestions,
-                    questionTypeForRefresh: 'multipleChoice',
+                    questionTypeForRefresh: room.mode === 'trueFalse' ? 'trueFalse' : 'multipleChoice',
                     summaryNote: `Peringkat #${
                       room.players.findIndex((p) => p.id === playerId) + 1
                     } dari ${room.players.length} peserta di Room ${room.code}.`,

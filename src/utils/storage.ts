@@ -272,7 +272,7 @@ export interface GenerateGeminiPayload {
   questionType: 'trueFalse' | 'multipleChoice' | 'matchPairs' | 'wordScramble';
   subject: string;
   grade: string;
-  difficulty: 'Mudah' | 'Sedang' | 'Sulit' | 'Berjenjang';
+  difficulty: 'Mudah' | 'Sedang' | 'Sulit' | 'Ekstra Sulit' | 'Berjenjang';
   topic?: string;
   count: number;
   excludeStatements?: string[];
@@ -588,4 +588,59 @@ export function pickAutoPlayerNames(
   }
   return result;
 }
+
+const AUTO_GEMINI_KEY = 'cerdasgerak_auto_gemini_v1';
+const DIFFICULTY_TIER_KEY = 'cerdasgerak_difficulty_tier_v1';
+
+export function loadAutoGeminiEnabled(): boolean {
+  try {
+    const raw = localStorage.getItem(AUTO_GEMINI_KEY);
+    if (raw === null) return true; // default ON so Gemini proactively prepares harder questions
+    return raw === '1';
+  } catch {
+    return true;
+  }
+}
+
+export function saveAutoGeminiEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(AUTO_GEMINI_KEY, enabled ? '1' : '0');
+  } catch {
+    // ignore
+  }
+}
+
+export function loadDifficultyTiers(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(DIFFICULTY_TIER_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function getNextGeminiDifficulty(
+  subject: string,
+  tiers: Record<string, number>
+): 'Berjenjang' | 'Sedang' | 'Sulit' | 'Ekstra Sulit' {
+  const tier = tiers[subject] || 0;
+  if (tier <= 0) return 'Berjenjang';
+  if (tier === 1) return 'Sedang';
+  if (tier === 2) return 'Sulit';
+  return 'Ekstra Sulit';
+}
+
+export function bumpDifficultyTier(subject: string): Record<string, number> {
+  const tiers = loadDifficultyTiers();
+  const next = { ...tiers, [subject]: (tiers[subject] || 0) + 1 };
+  try {
+    localStorage.setItem(DIFFICULTY_TIER_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
 

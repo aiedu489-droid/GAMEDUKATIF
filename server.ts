@@ -8,10 +8,12 @@ import { WebSocketServer, type WebSocket } from 'ws';
 
 type DifficultyLevel = 'Mudah' | 'Sedang' | 'Sulit';
 
+type RoomMode = 'multipleChoice' | 'trueFalse';
+
 interface ServerQuestion {
   id: string;
   question: string;
-  options: [string, string, string, string];
+  options: string[];
   correctIndex: number;
   explanation: string;
   subject: string;
@@ -36,6 +38,7 @@ type RoomPhase = 'LOBBY' | 'QUESTION' | 'REVEAL' | 'FINISHED';
 interface RoomState {
   code: string;
   hostId: string;
+  mode: RoomMode;
   subject: string;
   grade: string;
   phase: RoomPhase;
@@ -127,6 +130,7 @@ function serializeRoomForClient(room: RoomState) {
   return {
     code: room.code,
     hostId: room.hostId,
+    mode: room.mode,
     subject: room.subject,
     grade: room.grade,
     phase: room.phase,
@@ -424,6 +428,25 @@ async function startServer() {
     res.json({ ok: true, activeRooms: rooms.size, geminiReady: Boolean(process.env.GEMINI_API_KEY) });
   });
 
+  app.get('/api/rooms/:code', (req, res) => {
+    const code = String(req.params.code || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const room = rooms.get(code);
+    if (!room) {
+      res.status(404).json({ exists: false, error: `Room "${code}" tidak ditemukan.` });
+      return;
+    }
+    res.json({
+      exists: true,
+      code: room.code,
+      mode: room.mode,
+      subject: room.subject,
+      grade: room.grade,
+      phase: room.phase,
+      playerCount: room.players.size,
+      totalQuestions: room.questions.length,
+    });
+  });
+
   app.post('/api/gemini/generate-questions', async (req, res) => {
     if (!process.env.GEMINI_API_KEY) {
       res.status(503).json({
@@ -442,14 +465,14 @@ async function startServer() {
     const grade = String(body.grade || 'Semua Jenjang').trim().slice(0, 30);
     const difficulty = String(body.difficulty || 'Berjenjang').trim().slice(0, 20);
     const topic = String(body.topic || '').trim().slice(0, 120);
-    const count = Math.max(2, Math.min(15, Number(body.count) || 6));
+    const count = Math.max(2, Math.min(24, Number(body.count) || 8));
     const sourceText = String(body.sourceText || '').trim().slice(0, 12000);
 
     const excludeList = Array.isArray(body.excludeStatements)
       ? body.excludeStatements
           .map((s) => String(s || '').trim().slice(0, 140))
           .filter(Boolean)
-          .slice(0, 30)
+          .slice(0, 40)
       : [];
 
     const typeDescMap: Record<string, string> = {
@@ -461,7 +484,9 @@ async function startServer() {
 
     const difficultyInstruction =
       difficulty === 'Berjenjang'
-        ? 'Urutkan tingkat kesulitan secara bertahap: sepertiga awal Mudah, sepertiga tengah Sedang, sepertiga akhir Sulit.'
+        ? 'Urutkan tingkat kesulitan secara bertahap dan semakin menantang: sepertiga awal Mudah, sepertiga tengah Sedang, sepertiga akhir Sulit (HOTS / penalaran).'
+        : difficulty === 'Ekstra Sulit'
+        ? 'Semua soal harus tingkat HOTS / Ekstra Sulit (analisis mendalam, aplikasi konsep, atau pemecahan masalah multi-langkah), tetapi tandai field difficulty sebagai "Sulit".'
         : `Semua soal harus berada pada tingkat kesulitan ${difficulty}.`;
 
     const promptLines = [
@@ -590,6 +615,7 @@ async function startServer() {
         const className = String(msg.className || '').trim().slice(0, 20);
         const subject = String(msg.subject || 'Semua Mapel').trim().slice(0, 40);
         const grade = String(msg.grade || 'Semua Jenjang').trim().slice(0, 25);
+        const mode: RoomMode = msg.mode === 'trueFalse' ? 'trueFalse' : 'multipleChoice';
         const rawQuestions = Array.isArray(msg.questions) ? msg.questions : [];
         const questions: ServerQuestion[] = rawQuestions
           .filter(
@@ -598,10 +624,10 @@ async function startServer() {
               typeof q === 'object' &&
               typeof (q as ServerQuestion).question === 'string' &&
               Array.isArray((q as ServerQuestion).options) &&
-              (q as ServerQuestion).options.length === 4 &&
+              ((q as ServerQuestion).options.length === 2 || (q as ServerQuestion).options.length === 4) &&
               typeof (q as ServerQuestion).correctIndex === 'number'
           )
-          .slice(0, 15);
+          .slice(0, 20);
 
         if (!playerId || questions.length === 0) {
           sendError(ws, 'Gagal membuat room: soal tidak tersedia.');
@@ -612,6 +638,7 @@ async function startServer() {
         const room: RoomState = {
           code,
           hostId: playerId,
+          mode,
           subject,
           grade,
           phase: 'LOBBY',
@@ -643,15 +670,32 @@ async function startServer() {
         return;
       }
 
+      if (type === 'room:leave') {
+        if (meta.roomCode && meta.playerId) {
+          const room = rooms.get(meta.roomCode);
+          const player = room?.players.get(meta.playerId);
+          if (room && player) {
+            player.connected = false;
+            broadcastRoom(room);
+          }
+          meta.roomCode = null;
+          meta.playerId = null;
+        }
+        return;
+      }
+
       if (type === 'room:join') {
-        const code = String(msg.roomCode || '').trim().toUpperCase();
+        const code = String(msg.roomCode || '')
+          .trim()
+          .toUpperCase()
+          .replace(/[^A-Z0-9]/g, '');
         const playerId = String(msg.playerId || '').trim();
         const playerName = String(msg.playerName || 'Siswa').trim().slice(0, 40) || 'Siswa';
         const className = String(msg.className || '').trim().slice(0, 20);
         const room = rooms.get(code);
 
         if (!room) {
-          sendError(ws, `Room "${code}" tidak ditemukan. Periksa kembali kode room.`);
+          sendError(ws, `Room "${code}" tidak ditemukan. Periksa kembali kode undangan dari host.`);
           return;
         }
         if (!playerId) {
@@ -709,10 +753,10 @@ async function startServer() {
               typeof q === 'object' &&
               typeof (q as ServerQuestion).question === 'string' &&
               Array.isArray((q as ServerQuestion).options) &&
-              (q as ServerQuestion).options.length === 4 &&
+              ((q as ServerQuestion).options.length === 2 || (q as ServerQuestion).options.length === 4) &&
               typeof (q as ServerQuestion).correctIndex === 'number'
           )
-          .slice(0, 15);
+          .slice(0, 20);
         if (valid.length === 0) return;
         room.questions = valid;
         for (const p of room.players.values()) {
@@ -770,9 +814,9 @@ async function startServer() {
 
         const qIdx = Number(msg.questionIndex);
         const optIdx = Number(msg.optionIndex);
-        if (qIdx !== room.questionIndex || optIdx < 0 || optIdx > 3) return;
-
         const currentQ = room.questions[room.questionIndex];
+        if (!currentQ || qIdx !== room.questionIndex || optIdx < 0 || optIdx >= currentQ.options.length) return;
+
         player.answeredCurrent = true;
         player.lastPick = optIdx;
 
@@ -807,13 +851,42 @@ async function startServer() {
         const room = rooms.get(meta.roomCode);
         const player = room?.players.get(meta.playerId);
         if (room && player) {
-          player.connected = false;
-          broadcastRoom(room);
+          // Only mark offline if no other active socket holds this same playerId in this room
+          let stillConnected = false;
+          for (const [otherWs, otherMeta] of clients.entries()) {
+            if (
+              otherWs !== ws &&
+              otherWs.readyState === 1 &&
+              otherMeta.roomCode === meta.roomCode &&
+              otherMeta.playerId === meta.playerId
+            ) {
+              stillConnected = true;
+              break;
+            }
+          }
+          if (!stillConnected) {
+            player.connected = false;
+            broadcastRoom(room);
+          }
         }
       }
       clients.delete(ws);
     });
   });
+
+  // Heartbeat keepalive so mobile/remote devices behind Cloud Run proxies stay connected
+  const heartbeatInterval = setInterval(() => {
+    for (const ws of clients.keys()) {
+      if (ws.readyState === 1) {
+        try {
+          ws.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, 25000);
+  wss.on('close', () => clearInterval(heartbeatInterval));
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`CerdasGerak server listening on http://0.0.0.0:${PORT}`);

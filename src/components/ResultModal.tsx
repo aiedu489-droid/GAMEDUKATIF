@@ -10,6 +10,8 @@ interface ResultModalProps {
   allScores: ScoreRecord[];
   isRefreshingQuestions?: boolean;
   refreshError?: string;
+  autoRefreshNotice?: string;
+  nextDifficultyLabel?: string;
   onRefreshWithGemini?: () => void;
   onPlayAgain: () => void;
   onBackHome: () => void;
@@ -23,6 +25,8 @@ export function ResultModal({
   allScores,
   isRefreshingQuestions = false,
   refreshError = '',
+  autoRefreshNotice = '',
+  nextDifficultyLabel = 'Lebih Sulit',
   onRefreshWithGemini,
   onPlayAgain,
   onBackHome,
@@ -83,6 +87,12 @@ export function ResultModal({
           <p className="text-sm text-slate-600 text-center">{result.summaryNote}</p>
         )}
 
+        {autoRefreshNotice && !refreshError && (
+          <p className="text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 rounded-xl p-3 text-center">
+            {autoRefreshNotice}
+          </p>
+        )}
+
         {refreshError && (
           <p className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl p-3 text-center">
             {refreshError}
@@ -99,12 +109,12 @@ export function ResultModal({
             {isRefreshingQuestions ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Mengganti soal dengan soal baru dari Gemini...</span>
+                <span>Gemini sedang membuat soal lebih sulit...</span>
               </>
             ) : (
               <>
                 <Sparkles className="w-4 h-4 text-amber-300" />
-                <span>Ganti Soal Selesai dengan Soal Baru (Gemini)</span>
+                <span>Buat Soal Baru ({nextDifficultyLabel}) dengan Gemini</span>
               </>
             )}
           </button>

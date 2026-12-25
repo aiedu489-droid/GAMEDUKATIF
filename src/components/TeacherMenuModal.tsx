@@ -109,13 +109,14 @@ export function TeacherMenuModal({
   const [gemType, setGemType] = useState<'multipleChoice' | 'trueFalse' | 'matchPairs' | 'wordScramble'>('multipleChoice');
   const [gemSubject, setGemSubject] = useState<SubjectFilter>(defaultSubject);
   const [gemGrade, setGemGrade] = useState<GradeFilter>(defaultGrade === 'Semua Jenjang' ? 'SMP' : defaultGrade);
-  const [gemDifficulty, setGemDifficulty] = useState<'Berjenjang' | DifficultyLevel>('Berjenjang');
-  const [gemCount, setGemCount] = useState<number>(6);
+  const [gemDifficulty, setGemDifficulty] = useState<'Berjenjang' | 'Ekstra Sulit' | DifficultyLevel>('Berjenjang');
+  const [gemCount, setGemCount] = useState<number>(12);
   const [gemTopic, setGemTopic] = useState('');
   const [gemSourceText, setGemSourceText] = useState('');
   const [gemReplaceSeen, setGemReplaceSeen] = useState(true);
   const [gemFile, setGemFile] = useState<{ name: string; mimeType: string; base64: string } | null>(null);
   const [gemLoading, setGemLoading] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState('');
   const [gemError, setGemError] = useState('');
 
   // Form True/False
@@ -230,6 +231,46 @@ export function TeacherMenuModal({
     } catch (err) {
       setGemError(err instanceof Error ? err.message : 'Gagal membuat soal dengan Gemini.');
     } finally {
+      setGemLoading(false);
+    }
+  };
+
+  const handleExpandAllSubjects = async () => {
+    setGemError('');
+    setImportMsg('');
+    setGemLoading(true);
+    const allSubjects = SUBJECT_LIST.filter((s) => s !== 'Semua Mapel');
+    let workingBank = bank;
+    let totalAdded = 0;
+
+    try {
+      for (let i = 0; i < allSubjects.length; i++) {
+        const subj = allSubjects[i];
+        setBulkProgress(`Membuat ${subj} (${i + 1}/${allSubjects.length})...`);
+        const res = await generateQuestionsWithGemini({
+          questionType: gemType,
+          subject: subj,
+          grade: gemGrade,
+          difficulty: 'Berjenjang',
+          count: 8,
+        });
+        if (res.items.length > 0) {
+          workingBank = mergeGeneratedQuestions(workingBank, res.questionType, res.items);
+          totalAdded += res.items.length;
+          onUpdateBank(workingBank);
+        }
+      }
+      setImportMsg(
+        `Selesai! Gemini berhasil menambahkan ${totalAdded} soal berjenjang baru ke semua ${allSubjects.length} mata pelajaran dan menyimpannya di cache lokal.`
+      );
+    } catch (err) {
+      setGemError(
+        err instanceof Error
+          ? `Berhenti di tengah proses: ${err.message} (${totalAdded} soal sudah tersimpan).`
+          : 'Gagal memperbanyak soal semua mapel.'
+      );
+    } finally {
+      setBulkProgress('');
       setGemLoading(false);
     }
   };
@@ -508,6 +549,7 @@ export function TeacherMenuModal({
                     <option value="Mudah">Mudah</option>
                     <option value="Sedang">Sedang</option>
                     <option value="Sulit">Sulit</option>
+                    <option value="Ekstra Sulit">Ekstra Sulit (HOTS)</option>
                   </select>
                 </div>
               </div>
@@ -532,10 +574,10 @@ export function TeacherMenuModal({
                     onChange={(e) => setGemCount(Number(e.target.value))}
                     className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F7FB] border border-slate-200 text-sm font-semibold"
                   >
-                    <option value={5}>5 Soal</option>
-                    <option value={6}>6 Soal</option>
-                    <option value={10}>10 Soal</option>
+                    <option value={8}>8 Soal</option>
                     <option value={12}>12 Soal</option>
+                    <option value={18}>18 Soal</option>
+                    <option value={24}>24 Soal</option>
                   </select>
                 </div>
               </div>
@@ -597,23 +639,44 @@ export function TeacherMenuModal({
                 </span>
               </label>
 
-              <button
-                type="submit"
-                disabled={gemLoading}
-                className="w-full min-h-[52px] px-5 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-display font-bold text-base inline-flex items-center justify-center gap-2.5 cursor-pointer"
-              >
-                {gemLoading ? (
-                  <>
-                    <Loader2 className="w-5 h-5 animate-spin" />
-                    <span>Gemini sedang menyusun soal...</span>
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="w-5 h-5" />
-                    <span>Buat Soal Baru dengan Gemini</span>
-                  </>
-                )}
-              </button>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="submit"
+                  disabled={gemLoading}
+                  className="flex-1 min-h-[52px] px-5 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-display font-bold text-sm sm:text-base inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {gemLoading && !bulkProgress ? (
+                    <>
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                      <span>Gemini sedang menyusun soal...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-5 h-5" />
+                      <span>Buat {gemCount} Soal ({gemDifficulty})</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={gemLoading}
+                  onClick={handleExpandAllSubjects}
+                  className="min-h-[52px] px-4 py-3 rounded-xl bg-[#16233B] hover:bg-slate-800 disabled:opacity-60 text-white font-display font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                >
+                  {bulkProgress ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>{bulkProgress}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-4 h-4 text-amber-300" />
+                      <span>Perbanyak Semua 6 Mapel</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </form>
           )}
 
