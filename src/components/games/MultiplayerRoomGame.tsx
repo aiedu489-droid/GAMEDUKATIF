@@ -23,10 +23,28 @@ import {
   TrueFalseQuestion,
 } from '../../types/game';
 import { soundFX } from '../../utils/audio';
+import { testConnection } from '../../utils/firebase';
+import {
+  createCloudRoom,
+  FirestorePlayerDoc,
+  FirestoreRoomDoc,
+  getLevelMeta,
+  joinCloudRoom,
+  leaveCloudRoom,
+  nextCloudQuestion,
+  normalizeRoomCode,
+  renameCloudPlayer,
+  replaceCloudQuestions,
+  restartCloudGame,
+  revealCloudQuestion,
+  RoomMode,
+  startCloudGame,
+  submitCloudAnswer,
+  subscribeCloudPlayers,
+  subscribeCloudRoom,
+} from '../../utils/firebaseRooms';
 import { generateQuestionsWithGemini, pickAutoPlayerNames } from '../../utils/storage';
 import { GameHud } from '../GameHud';
-
-type RoomMode = 'multipleChoice' | 'trueFalse';
 
 interface MultiplayerRoomGameProps {
   playerName: string;
@@ -45,51 +63,12 @@ interface MultiplayerRoomGameProps {
   onExit: () => void;
 }
 
-interface RoomPlayerView {
-  id: string;
-  name: string;
-  className: string;
-  score: number;
-  correctCount: number;
-  answeredCurrent: boolean;
-  lastPoints: number;
-  lastPick: number | null;
-  connected: boolean;
-}
-
-interface RoomStateView {
-  code: string;
-  hostId: string;
-  mode: RoomMode;
-  subject: string;
-  grade: string;
-  phase: 'LOBBY' | 'QUESTION' | 'REVEAL' | 'FINISHED';
-  questionIndex: number;
-  totalQuestions: number;
-  roundSeconds: number;
-  levelNumber: number;
-  levelLabel: string;
-  questionStartedAt: number;
-  serverNow: number;
-  currentQuestion: {
-    id: string;
-    question: string;
-    options: string[];
-    subject: string;
-    grade?: string;
-    difficulty?: string;
-    correctIndex?: number;
-    explanation?: string;
-  } | null;
-  players: RoomPlayerView[];
-}
-
 function getOrCreatePlayerId(): string {
   try {
-    const existing = sessionStorage.getItem('cerdasgerak_ws_pid');
-    if (existing) return existing;
+    const existing = sessionStorage.getItem('cerdasgerak_cloud_pid');
+    if (existing && /^[a-zA-Z0-9_-]{4,64}$/.test(existing)) return existing;
     const id = `p-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    sessionStorage.setItem('cerdasgerak_ws_pid', id);
+    sessionStorage.setItem('cerdasgerak_cloud_pid', id);
     return id;
   } catch {
     return `p-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -114,12 +93,10 @@ export function MultiplayerRoomGame({
 }: MultiplayerRoomGameProps) {
   const playerId = useMemo(() => getOrCreatePlayerId(), []);
   const urlRoom = useMemo(() => {
-    const cleanProp = initialJoinCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const cleanProp = normalizeRoomCode(initialJoinCode);
     if (cleanProp) return cleanProp;
     try {
-      return (new URLSearchParams(window.location.search).get('room') || '')
-        .toUpperCase()
-        .replace(/[^A-Z0-9]/g, '');
+      return normalizeRoomCode(new URLSearchParams(window.location.search).get('room') || '');
     } catch {
       return '';
     }
@@ -133,9 +110,12 @@ export function MultiplayerRoomGame({
   const [localClass, setLocalClass] = useState(classNameValue);
   const [joinCode, setJoinCode] = useState(urlRoom);
   const [roomMode, setRoomMode] = useState<RoomMode>('multipleChoice');
-  const [wsConnected, setWsConnected] = useState(false);
-  const [room, setRoom] = useState<RoomStateView | null>(null);
+  const [cloudReady, setCloudReady] = useState(false);
+  const [activeRoomCode, setActiveRoomCode] = useState('');
+  const [room, setRoom] = useState<FirestoreRoomDoc | null>(null);
+  const [players, setPlayers] = useState<FirestorePlayerDoc[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
+  const [creating, setCreating] = useState(false);
   const [joining, setJoining] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -143,138 +123,254 @@ export function MultiplayerRoomGame({
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [showQr, setShowQr] = useState(true);
   const [localPick, setLocalPick] = useState<number | null>(null);
+  const [submittingPick, setSubmittingPick] = useState(false);
   const [timeLeft, setTimeLeft] = useState(15);
   const [questionCount, setQuestionCount] = useState<5 | 10 | 15>(10);
   const [generatingHarder, setGeneratingHarder] = useState(false);
   const [renameSaved, setRenameSaved] = useState(false);
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const roomRef = useRef<RoomStateView | null>(null);
-  roomRef.current = room;
   const localNameRef = useRef(localName);
   localNameRef.current = localName;
   const localClassRef = useRef(localClass);
   localClassRef.current = localClass;
   const onQuestionsSeenRef = useRef(onQuestionsSeen);
   onQuestionsSeenRef.current = onQuestionsSeen;
+  const playersRef = useRef<FirestorePlayerDoc[]>(players);
+  playersRef.current = players;
   const autoJoinedRef = useRef(false);
   const autoCreatedRef = useRef(false);
-  const lastPhaseRef = useRef<string>('');
-  const lastQIdxRef = useRef<number>(-1);
-
-  const sendPayload = useCallback((payload: Record<string, unknown>) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
-    }
-  }, []);
+  const lastPhaseRef = useRef('');
+  const lastQIdxRef = useRef(-1);
+  const autoRevealedIdxRef = useRef(-1);
 
   const effectiveName = localName.trim() || 'Siswa';
+  const me = players.find((p) => p.id === playerId) ?? null;
+  const isHost = room ? room.hostId === playerId : false;
+  const currentQuestion = room ? room.questions[room.questionIndex] ?? null : null;
+  const levelMeta = room ? getLevelMeta(room.questionIndex, room.totalQuestions) : { levelNumber: 1, levelLabel: 'Mudah' };
 
+  // Test Firestore connectivity once on mount
   useEffect(() => {
-    let closedByUser = false;
-    let reconnectTimer: number | null = null;
+    let active = true;
+    testConnection().then((ok) => {
+      if (active) setCloudReady(ok);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
-    function connect() {
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-      wsRef.current = ws;
-
-      ws.onopen = () => {
-        setWsConnected(true);
-        setErrorMsg('');
-        const activeCode = roomRef.current?.code;
-        if (activeCode) {
-          ws.send(
-            JSON.stringify({
-              type: 'room:join',
-              roomCode: activeCode,
-              playerId,
-              playerName: localNameRef.current.trim() || 'Siswa',
-              className: localClassRef.current.trim(),
-            })
-          );
-        } else if (urlRoom && !autoJoinedRef.current) {
-          autoJoinedRef.current = true;
-          ws.send(
-            JSON.stringify({
-              type: 'room:join',
-              roomCode: urlRoom,
-              playerId,
-              playerName: localNameRef.current.trim() || 'Siswa',
-              className: localClassRef.current.trim(),
-            })
-          );
-        }
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(String(event.data));
-          if (msg.type === 'room:error') {
-            setJoining(false);
-            setErrorMsg(msg.message || 'Terjadi kesalahan room.');
-          } else if (msg.type === 'room:state') {
-            const nextState = msg.state as RoomStateView;
-            setJoining(false);
-            setRoom(nextState);
-            setErrorMsg('');
-
-            if (
-              nextState.phase === 'QUESTION' &&
-              (lastPhaseRef.current !== 'QUESTION' || lastQIdxRef.current !== nextState.questionIndex)
-            ) {
-              setLocalPick(null);
-            }
-            if (nextState.phase === 'REVEAL' && lastPhaseRef.current !== 'REVEAL') {
-              if (nextState.currentQuestion?.id) {
-                onQuestionsSeenRef.current([nextState.currentQuestion.id]);
-              }
-              const me = nextState.players.find((p) => p.id === playerId);
-              if (me && me.lastPoints > 0) soundFX.playCorrect();
-              else soundFX.playWrong();
-            }
-            if (nextState.phase === 'FINISHED' && lastPhaseRef.current !== 'FINISHED') {
-              soundFX.playWin();
-            }
-            lastPhaseRef.current = nextState.phase;
-            lastQIdxRef.current = nextState.questionIndex;
-          }
-        } catch {
-          // ignore malformed messages
-        }
-      };
-
-      ws.onclose = () => {
-        setWsConnected(false);
-        if (!closedByUser) {
-          reconnectTimer = window.setTimeout(connect, 1500);
-        }
-      };
+  // Subscribe to live room document and players subcollection via Firestore onSnapshot
+  useEffect(() => {
+    if (!activeRoomCode) {
+      setRoom(null);
+      setPlayers([]);
+      return;
     }
 
-    connect();
+    const unsubRoom = subscribeCloudRoom(
+      activeRoomCode,
+      (nextRoom) => {
+        if (!nextRoom) {
+          setErrorMsg(`Room "${activeRoomCode}" sudah tidak tersedia.`);
+          setActiveRoomCode('');
+          setRoom(null);
+          return;
+        }
+        setRoom(nextRoom);
+        setErrorMsg('');
+
+        if (
+          nextRoom.phase === 'QUESTION' &&
+          (lastPhaseRef.current !== 'QUESTION' || lastQIdxRef.current !== nextRoom.questionIndex)
+        ) {
+          setLocalPick(null);
+          setSubmittingPick(false);
+          autoRevealedIdxRef.current = -1;
+        }
+        if (nextRoom.phase === 'REVEAL' && lastPhaseRef.current !== 'REVEAL') {
+          const q = nextRoom.questions[nextRoom.questionIndex];
+          if (q?.id) onQuestionsSeenRef.current([q.id]);
+          const myDoc = playersRef.current.find((p) => p.id === playerId);
+          if (myDoc && myDoc.lastQuestionIndex === nextRoom.questionIndex && myDoc.lastPoints > 0) {
+            soundFX.playCorrect();
+          } else {
+            soundFX.playWrong();
+          }
+        }
+        if (nextRoom.phase === 'FINISHED' && lastPhaseRef.current !== 'FINISHED') {
+          soundFX.playWin();
+        }
+        lastPhaseRef.current = nextRoom.phase;
+        lastQIdxRef.current = nextRoom.questionIndex;
+      },
+      (err) => {
+        setErrorMsg('Koneksi room terganggu. Silakan periksa jaringan Anda.');
+        console.error(err);
+      }
+    );
+
+    const unsubPlayers = subscribeCloudPlayers(
+      activeRoomCode,
+      (list) => {
+        setPlayers(list);
+      },
+      (err) => {
+        console.error(err);
+      }
+    );
 
     return () => {
-      closedByUser = true;
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      wsRef.current?.close();
+      unsubRoom();
+      unsubPlayers();
     };
-  }, [playerId, urlRoom]);
+  }, [activeRoomCode, playerId]);
 
+  // Auto-join room from ?room=CODE URL (works on Netlify SPA redirect!)
+  useEffect(() => {
+    if (!cloudReady || !urlRoom || activeRoomCode || autoJoinedRef.current) return;
+    autoJoinedRef.current = true;
+    setJoining(true);
+    setErrorMsg('');
+    joinCloudRoom({
+      roomCode: urlRoom,
+      playerId,
+      playerName: localNameRef.current.trim() || 'Siswa',
+      className: localClassRef.current.trim(),
+    })
+      .then((res) => {
+        if (!res.ok || !res.roomCode) {
+          setErrorMsg(res.error || `Room "${urlRoom}" tidak ditemukan.`);
+          return;
+        }
+        setActiveRoomCode(res.roomCode);
+      })
+      .catch(() => {
+        setErrorMsg('Gagal terhubung ke room. Coba lagi dalam beberapa detik.');
+      })
+      .finally(() => {
+        setJoining(false);
+      });
+  }, [activeRoomCode, cloudReady, playerId, urlRoom]);
+
+  const buildRoomDeck = useCallback(
+    (modeToUse: RoomMode) => {
+      const canTF = modeToUse === 'trueFalse' && trueFalseQuestions.length > 0;
+      return canTF
+        ? buildProgressiveDeck(trueFalseQuestions, seenIds, questionCount).map((q) => ({
+            id: q.id,
+            question: q.statement,
+            options: ['BENAR', 'SALAH'],
+            correctIndex: q.answer ? 0 : 1,
+            explanation: q.explanation,
+            subject: q.subject,
+            grade: q.grade,
+            difficulty: q.difficulty,
+          }))
+        : buildProgressiveDeck(questions, seenIds, questionCount);
+    },
+    [questionCount, questions, seenIds, trueFalseQuestions]
+  );
+
+  // Auto-create room when opened via "Undang Perangkat Lain" button on TitleScreen
+  useEffect(() => {
+    if (!autoCreateOnConnect || !cloudReady || activeRoomCode || urlRoom || autoCreatedRef.current) {
+      return;
+    }
+    autoCreatedRef.current = true;
+    setCreating(true);
+    setErrorMsg('');
+    const deck = buildRoomDeck('multipleChoice');
+    createCloudRoom({
+      hostId: playerId,
+      hostName: localNameRef.current.trim() || 'Host',
+      hostClassName: localClassRef.current.trim(),
+      subject: selectedSubject,
+      grade: selectedGrade,
+      mode: 'multipleChoice',
+      questions: deck,
+    })
+      .then((code) => {
+        setActiveRoomCode(code);
+      })
+      .catch(() => {
+        setErrorMsg('Gagal membuat room undangan. Periksa koneksi internet Anda.');
+      })
+      .finally(() => {
+        setCreating(false);
+      });
+  }, [
+    activeRoomCode,
+    autoCreateOnConnect,
+    buildRoomDeck,
+    cloudReady,
+    playerId,
+    selectedGrade,
+    selectedSubject,
+    urlRoom,
+  ]);
+
+  // Countdown timer & Host auto-reveal when time runs out or everyone answered
   useEffect(() => {
     if (!room || room.phase !== 'QUESTION') return;
-    const offset = Date.now() - room.serverNow;
-    const update = () => {
-      const approxServerNow = Date.now() - offset;
-      const elapsed = Math.max(0, (approxServerNow - room.questionStartedAt) / 1000);
+
+    const updateTimer = () => {
+      const elapsed = Math.max(0, (Date.now() - room.questionStartedAtMs) / 1000);
       const rem = Math.max(0, Math.ceil(room.roundSeconds - elapsed));
       setTimeLeft(rem);
+
+      if (
+        isHost &&
+        rem <= 0 &&
+        autoRevealedIdxRef.current !== room.questionIndex
+      ) {
+        autoRevealedIdxRef.current = room.questionIndex;
+        revealCloudQuestion(room.code, room.questionIndex).catch(() => {});
+      }
     };
-    update();
-    const iv = window.setInterval(update, 250);
+
+    updateTimer();
+    const iv = window.setInterval(updateTimer, 250);
     return () => window.clearInterval(iv);
-  }, [room]);
+  }, [isHost, room]);
+
+  // Host auto-reveal when all connected players have answered the current question
+  useEffect(() => {
+    if (!room || !isHost || room.phase !== 'QUESTION') return;
+    const connectedPlayers = players.filter((p) => p.connected);
+    if (connectedPlayers.length === 0) return;
+    const allAnswered = connectedPlayers.every(
+      (p) => p.lastQuestionIndex === room.questionIndex
+    );
+    if (allAnswered && autoRevealedIdxRef.current !== room.questionIndex) {
+      autoRevealedIdxRef.current = room.questionIndex;
+      revealCloudQuestion(room.code, room.questionIndex).catch(() => {});
+    }
+  }, [isHost, players, room]);
+
+  // Generate QR code whenever room code is ready
+  useEffect(() => {
+    if (!room?.code) {
+      setQrDataUrl('');
+      return;
+    }
+    const url = `${window.location.origin}${window.location.pathname}?room=${room.code}`;
+    let active = true;
+    QRCode.toDataURL(url, {
+      width: 220,
+      margin: 1,
+      color: { dark: '#16233B', light: '#FFFFFF' },
+    })
+      .then((dataUrl) => {
+        if (active) setQrDataUrl(dataUrl);
+      })
+      .catch(() => {
+        if (active) setQrDataUrl('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [room?.code]);
 
   const handleSaveNameChange = (nextName: string, nextClass: string) => {
     setLocalName(nextName);
@@ -282,86 +378,92 @@ export function MultiplayerRoomGame({
     onChangeProfile(nextName, nextClass);
   };
 
-  const handleRenameInLobby = (e: React.FormEvent) => {
+  const handleRenameInLobby = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!localName.trim()) return;
+    if (!localName.trim() || !room) return;
     onChangeProfile(localName.trim(), localClass.trim());
-    sendPayload({
-      type: 'player:rename',
-      playerName: localName.trim(),
-      className: localClass.trim(),
-    });
-    setRenameSaved(true);
-    setTimeout(() => setRenameSaved(false), 1800);
+    try {
+      await renameCloudPlayer(room.code, playerId, localName.trim(), localClass.trim());
+      setRenameSaved(true);
+      setTimeout(() => setRenameSaved(false), 1800);
+    } catch {
+      setErrorMsg('Gagal menyimpan perubahan nama.');
+    }
   };
 
-  const handleCreateRoom = () => {
+  const handleCreateRoom = async () => {
+    if (creating) return;
+    setCreating(true);
+    setErrorMsg('');
+    onChangeProfile(localName.trim(), localClass.trim());
     const canTF = roomMode === 'trueFalse' && trueFalseQuestions.length > 0;
-    const payloadQuestions = canTF
-      ? buildProgressiveDeck(trueFalseQuestions, seenIds, questionCount).map((q) => ({
-          id: q.id,
-          question: q.statement,
-          options: ['BENAR', 'SALAH'],
-          correctIndex: q.answer ? 0 : 1,
-          explanation: q.explanation,
-          subject: q.subject,
-          grade: q.grade,
-          difficulty: q.difficulty,
-        }))
-      : buildProgressiveDeck(questions, seenIds, questionCount);
+    const deck = buildRoomDeck(canTF ? 'trueFalse' : 'multipleChoice');
 
-    sendPayload({
-      type: 'room:create',
-      playerId,
-      playerName: effectiveName,
-      className: localClass.trim(),
-      subject: selectedSubject,
-      grade: selectedGrade,
-      mode: canTF ? 'trueFalse' : 'multipleChoice',
-      questions: payloadQuestions,
-    });
+    try {
+      const code = await createCloudRoom({
+        hostId: playerId,
+        hostName: effectiveName,
+        hostClassName: localClass.trim(),
+        subject: selectedSubject,
+        grade: selectedGrade,
+        mode: canTF ? 'trueFalse' : 'multipleChoice',
+        questions: deck,
+      });
+      setActiveRoomCode(code);
+    } catch {
+      setErrorMsg('Gagal membuat room. Pastikan perangkat terhubung ke internet.');
+    } finally {
+      setCreating(false);
+    }
   };
 
   const handleJoinRoom = async (e: React.FormEvent) => {
     e.preventDefault();
-    const clean = joinCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-    if (clean.length < 4) return;
+    const clean = normalizeRoomCode(joinCode);
+    if (clean.length < 4 || joining) return;
     setJoining(true);
     setErrorMsg('');
     onChangeProfile(localName.trim(), localClass.trim());
 
     try {
-      const checkRes = await fetch(`/api/rooms/${encodeURIComponent(clean)}`);
-      if (!checkRes.ok) {
-        const data = (await checkRes.json().catch(() => ({}))) as { error?: string };
+      const res = await joinCloudRoom({
+        roomCode: clean,
+        playerId,
+        playerName: effectiveName,
+        className: localClass.trim(),
+      });
+      if (!res.ok || !res.roomCode) {
         setErrorMsg(
-          data.error || `Room "${clean}" tidak ditemukan. Periksa kembali kode undangan dari host.`
+          res.error || `Room "${clean}" tidak ditemukan. Periksa kembali kode undangan dari host.`
         );
-        setJoining(false);
         return;
       }
+      setActiveRoomCode(res.roomCode);
     } catch {
-      // Proceed via WebSocket if REST check fails transiently
+      setErrorMsg('Gagal masuk ke room. Periksa koneksi internet Anda.');
+    } finally {
+      setJoining(false);
     }
-
-    sendPayload({
-      type: 'room:join',
-      roomCode: clean,
-      playerId,
-      playerName: effectiveName,
-      className: localClass.trim(),
-    });
   };
 
-  const handleSubmitPick = (optIdx: number) => {
-    if (!room || room.phase !== 'QUESTION' || localPick !== null) return;
+  const handleSubmitPick = async (optIdx: number) => {
+    if (!room || !me || room.phase !== 'QUESTION' || localPick !== null || submittingPick) return;
     setLocalPick(optIdx);
+    setSubmittingPick(true);
     soundFX.playLock();
-    sendPayload({
-      type: 'answer:submit',
-      questionIndex: room.questionIndex,
-      optionIndex: optIdx,
-    });
+    try {
+      await submitCloudAnswer({
+        room,
+        player: me,
+        optionIndex: optIdx,
+        timeLeftSeconds: timeLeft,
+      });
+    } catch {
+      setLocalPick(null);
+      setErrorMsg('Gagal mengirim jawaban. Coba ketuk ulang.');
+    } finally {
+      setSubmittingPick(false);
+    }
   };
 
   const getInviteUrl = () => {
@@ -407,57 +509,6 @@ export function MultiplayerRoomGame({
       // ignore
     }
   };
-
-  useEffect(() => {
-    if (!room?.code) {
-      setQrDataUrl('');
-      return;
-    }
-    const url = `${window.location.origin}${window.location.pathname}?room=${room.code}`;
-    let active = true;
-    QRCode.toDataURL(url, {
-      width: 220,
-      margin: 1,
-      color: { dark: '#16233B', light: '#FFFFFF' },
-    })
-      .then((dataUrl) => {
-        if (active) setQrDataUrl(dataUrl);
-      })
-      .catch(() => {
-        if (active) setQrDataUrl('');
-      });
-    return () => {
-      active = false;
-    };
-  }, [room?.code]);
-
-  useEffect(() => {
-    if (!autoCreateOnConnect || !wsConnected || room || urlRoom || autoCreatedRef.current) return;
-    autoCreatedRef.current = true;
-    const deck = buildProgressiveDeck(questions, seenIds, questionCount);
-    sendPayload({
-      type: 'room:create',
-      playerId,
-      playerName: localNameRef.current.trim() || 'Host',
-      className: localClassRef.current.trim(),
-      subject: selectedSubject,
-      grade: selectedGrade,
-      mode: 'multipleChoice',
-      questions: deck,
-    });
-  }, [
-    autoCreateOnConnect,
-    playerId,
-    questionCount,
-    questions,
-    room,
-    seenIds,
-    selectedGrade,
-    selectedSubject,
-    sendPayload,
-    urlRoom,
-    wsConnected,
-  ]);
 
   const handleShareInvite = async () => {
     if (!room) return;
@@ -505,10 +556,12 @@ export function MultiplayerRoomGame({
               difficulty: q.difficulty,
             }))
           : (items as MultipleChoiceQuestion[]);
-      sendPayload({ type: 'questions:replace', questions: mapped });
-    } catch (err) {
+      await replaceCloudQuestions(room.code, mapped, players);
+    } catch {
+      // On static Netlify deployments without /api/gemini, allow swapping in a fresh shuffled local deck instead?
+      // Never fake Gemini output; show honest guidance.
       setErrorMsg(
-        err instanceof Error ? err.message : 'Gagal membuat soal lebih sulit dari Gemini.'
+        'Pembuatan soal baru Gemini memerlukan server backend aktif. Di Netlify statis, Anda tetap bisa langsung bermain atau memakai tombol Main Lagi.'
       );
     } finally {
       setGeneratingHarder(false);
@@ -516,14 +569,15 @@ export function MultiplayerRoomGame({
   };
 
   const handleLeaveAndExit = () => {
-    if (roomRef.current?.code) {
-      sendPayload({ type: 'room:leave' });
+    if (room?.code) {
+      void leaveCloudRoom(room.code, playerId, isHost);
     }
     onExit();
   };
 
-  const me = room?.players.find((p) => p.id === playerId);
-  const isHost = room ? room.hostId === playerId : false;
+  const answeredCount = room
+    ? players.filter((p) => p.lastQuestionIndex === room.questionIndex).length
+    : 0;
 
   return (
     <div className="min-h-screen bg-[#F4F7FB] flex flex-col justify-between pb-6">
@@ -541,8 +595,8 @@ export function MultiplayerRoomGame({
         timer={room?.phase === 'QUESTION' ? timeLeft : null}
         extraMetric={
           room && (room.phase === 'QUESTION' || room.phase === 'REVEAL')
-            ? `Lv.${room.levelNumber} ${room.levelLabel}`
-            : wsConnected
+            ? `Lv.${levelMeta.levelNumber} ${levelMeta.levelLabel}`
+            : cloudReady
             ? 'Terhubung'
             : 'Menyambung...'
         }
@@ -637,14 +691,14 @@ export function MultiplayerRoomGame({
                     <h2 className="font-display text-xl font-bold text-[#16233B]">
                       Buat Room Baru (Host)
                     </h2>
-                    {wsConnected ? (
+                    {cloudReady ? (
                       <Wifi className="w-5 h-5 text-emerald-600" />
                     ) : (
                       <WifiOff className="w-5 h-5 text-slate-400" />
                     )}
                   </div>
                   <p className="text-sm text-slate-600">
-                    Ruang kuis untuk <strong>{selectedSubject}</strong> ({selectedGrade}). Level soal otomatis naik dari Mudah ke Sulit.
+                    Ruang kuis untuk <strong>{selectedSubject}</strong> ({selectedGrade}). Bisa dimainkan lintas perangkat bahkan saat dibuka di Netlify.
                   </p>
 
                   <div className="pt-2 space-y-3">
@@ -706,11 +760,12 @@ export function MultiplayerRoomGame({
 
                 <button
                   type="button"
-                  disabled={!wsConnected}
+                  disabled={!cloudReady || creating}
                   onClick={handleCreateRoom}
-                  className="w-full min-h-[52px] rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-display font-bold text-base cursor-pointer"
+                  className="w-full min-h-[52px] rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-display font-bold text-base inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  Buat Kode Room
+                  {creating && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>{creating ? 'Membuat Room...' : 'Buat Kode Room'}</span>
                 </button>
               </section>
 
@@ -727,17 +782,15 @@ export function MultiplayerRoomGame({
                 <form onSubmit={handleJoinRoom} className="space-y-3">
                   <input
                     type="text"
-                    maxLength={6}
+                    maxLength={8}
                     value={joinCode}
-                    onChange={(e) =>
-                      setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))
-                    }
+                    onChange={(e) => setJoinCode(normalizeRoomCode(e.target.value))}
                     placeholder="KODE ROOM (CONTOH: KLS482)"
                     className="w-full min-h-[52px] px-4 rounded-xl bg-[#F4F7FB] border border-slate-300 font-mono-num text-center text-xl font-bold tracking-widest uppercase focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
                   <button
                     type="submit"
-                    disabled={!wsConnected || joining || joinCode.trim().length < 4}
+                    disabled={!cloudReady || joining || joinCode.trim().length < 4}
                     className="w-full min-h-[52px] rounded-xl bg-[#16233B] hover:bg-slate-800 disabled:opacity-50 text-white font-display font-bold text-base cursor-pointer"
                   >
                     {joining ? 'Menghubungkan ke Room...' : `Masuk Room sebagai ${effectiveName}`}
@@ -841,7 +894,7 @@ export function MultiplayerRoomGame({
                 <div className="flex flex-col gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => sendPayload({ type: 'game:start' })}
+                    onClick={() => startCloudGame(room.code).catch(() => setErrorMsg('Gagal memulai room.'))}
                     className="min-h-[52px] px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-display font-bold text-base inline-flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <Play className="w-5 h-5 fill-current" />
@@ -898,10 +951,10 @@ export function MultiplayerRoomGame({
             <div className="space-y-3">
               <div className="flex items-center gap-2 text-sm font-bold text-[#16233B]">
                 <Users className="w-4 h-4 text-blue-600" />
-                <span>Peserta di Lobby ({room.players.length})</span>
+                <span>Peserta di Lobby ({players.length})</span>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                {room.players.map((p) => (
+                {players.map((p) => (
                   <div
                     key={p.id}
                     className="p-3 rounded-xl bg-[#F4F7FB] border border-slate-200 flex items-center justify-between gap-2"
@@ -933,25 +986,27 @@ export function MultiplayerRoomGame({
         )}
 
         {/* Active Question / Reveal */}
-        {room && (room.phase === 'QUESTION' || room.phase === 'REVEAL') && room.currentQuestion && (
+        {room && (room.phase === 'QUESTION' || room.phase === 'REVEAL') && currentQuestion && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
             <div className="lg:col-span-8 space-y-4">
               <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-2">
                 <div className="text-xs font-semibold text-slate-500">
-                  Soal {room.questionIndex + 1}/{room.totalQuestions} · {room.currentQuestion.subject} · Level {room.levelNumber} ({room.levelLabel})
+                  Soal {room.questionIndex + 1}/{room.totalQuestions} · {currentQuestion.subject} · Level {levelMeta.levelNumber} ({levelMeta.levelLabel})
                 </div>
                 <h2 className="font-display text-xl sm:text-2xl font-bold text-[#16233B]">
-                  {room.currentQuestion.question}
+                  {currentQuestion.question}
                 </h2>
               </section>
 
               <section className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {room.currentQuestion.options.map((opt, idx) => {
-                  const isTwoOpt = room.currentQuestion!.options.length === 2;
+                {currentQuestion.options.map((opt, idx) => {
+                  const isTwoOpt = currentQuestion.options.length === 2;
                   const letter = isTwoOpt ? (idx === 0 ? 'B' : 'S') : ['A', 'B', 'C', 'D'][idx];
                   const isReveal = room.phase === 'REVEAL';
-                  const isCorrect = isReveal && idx === room.currentQuestion?.correctIndex;
-                  const isPicked = localPick === idx || me?.lastPick === idx;
+                  const isCorrect = isReveal && idx === currentQuestion.correctIndex;
+                  const myAnsweredThis = me && me.lastQuestionIndex === room.questionIndex;
+                  const isPicked =
+                    localPick === idx || (myAnsweredThis && me.lastPick === idx);
 
                   let cls =
                     isTwoOpt && idx === 0
@@ -971,7 +1026,7 @@ export function MultiplayerRoomGame({
                     <button
                       key={`${letter}-${idx}`}
                       type="button"
-                      disabled={room.phase !== 'QUESTION' || localPick !== null}
+                      disabled={room.phase !== 'QUESTION' || localPick !== null || Boolean(myAnsweredThis)}
                       onClick={() => handleSubmitPick(idx)}
                       className={`min-h-[76px] p-4 rounded-2xl border-2 text-left flex items-center gap-3 transition-colors cursor-pointer ${cls}`}
                     >
@@ -988,18 +1043,24 @@ export function MultiplayerRoomGame({
                 <section className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="space-y-1">
                     <p className="font-display font-bold text-base text-[#16233B]">
-                      {me && me.lastPoints > 0
-                        ? `Benar! +${me.lastPoints} poin (Level ${room.levelNumber})`
+                      {me && me.lastQuestionIndex === room.questionIndex && me.lastPoints > 0
+                        ? `Benar! +${me.lastPoints} poin (Level ${levelMeta.levelNumber})`
                         : 'Pembahasan Soal'}
                     </p>
                     <p className="text-sm text-slate-600">
-                      {room.currentQuestion.explanation}
+                      {currentQuestion.explanation}
                     </p>
                   </div>
                   {isHost && (
                     <button
                       type="button"
-                      onClick={() => sendPayload({ type: 'question:next' })}
+                      onClick={() =>
+                        nextCloudQuestion(
+                          room.code,
+                          room.questionIndex + 1,
+                          room.totalQuestions
+                        ).catch(() => setErrorMsg('Gagal lanjut ke soal berikutnya.'))
+                      }
                       className="min-h-[48px] px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-display font-bold text-sm whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       {room.questionIndex + 1 >= room.totalQuestions
@@ -1014,7 +1075,11 @@ export function MultiplayerRoomGame({
                 <div className="flex justify-end">
                   <button
                     type="button"
-                    onClick={() => sendPayload({ type: 'question:next' })}
+                    onClick={() =>
+                      revealCloudQuestion(room.code, room.questionIndex).catch(() =>
+                        setErrorMsg('Gagal menutup soal.')
+                      )
+                    }
                     className="px-4 py-2 min-h-[42px] rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                   >
                     Tutup Soal Sekarang
@@ -1029,11 +1094,11 @@ export function MultiplayerRoomGame({
                   Klasemen Langsung
                 </h3>
                 <span className="font-mono-num text-xs text-slate-500">
-                  {room.players.filter((p) => p.answeredCurrent).length}/{room.players.length} jawab
+                  {answeredCount}/{players.length} jawab
                 </span>
               </div>
               <div className="space-y-2 max-h-[340px] overflow-y-auto">
-                {room.players.map((p, rank) => (
+                {players.map((p, rank) => (
                   <div
                     key={p.id}
                     className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${
@@ -1051,7 +1116,7 @@ export function MultiplayerRoomGame({
                       </span>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      {room.phase === 'QUESTION' && p.answeredCurrent && (
+                      {room.phase === 'QUESTION' && p.lastQuestionIndex === room.questionIndex && (
                         <Check className="w-3.5 h-3.5 text-emerald-600" />
                       )}
                       <span className="font-mono-num text-sm font-bold text-blue-600">
@@ -1078,7 +1143,7 @@ export function MultiplayerRoomGame({
             </div>
 
             <div className="space-y-2.5">
-              {room.players.map((p, idx) => (
+              {players.map((p, idx) => (
                 <div
                   key={p.id}
                   className={`p-4 rounded-xl border flex items-center justify-between ${
@@ -1125,7 +1190,11 @@ export function MultiplayerRoomGame({
                   </button>
                   <button
                     type="button"
-                    onClick={() => sendPayload({ type: 'game:restart' })}
+                    onClick={() =>
+                      restartCloudGame(room.code, players).catch(() =>
+                        setErrorMsg('Gagal memulai ulang room.')
+                      )
+                    }
                     className="flex-1 min-h-[48px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-display font-bold text-sm cursor-pointer"
                   >
                     Main Lagi (Room Sama)
@@ -1141,8 +1210,8 @@ export function MultiplayerRoomGame({
                     totalCount: room.totalQuestions,
                     questionTypeForRefresh: room.mode === 'trueFalse' ? 'trueFalse' : 'multipleChoice',
                     summaryNote: `Peringkat #${
-                      room.players.findIndex((p) => p.id === playerId) + 1
-                    } dari ${room.players.length} peserta di Room ${room.code}.`,
+                      Math.max(1, players.findIndex((p) => p.id === playerId) + 1)
+                    } dari ${players.length} peserta di Room ${room.code}.`,
                   })
                 }
                 className="flex-1 min-h-[48px] px-4 rounded-xl bg-[#16233B] hover:bg-slate-800 text-white font-display font-bold text-sm cursor-pointer"

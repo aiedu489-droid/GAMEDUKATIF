@@ -1,0 +1,228 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidRoomCode(code) {
+      return code is string
+        && code.size() >= 4
+        && code.size() <= 8
+        && code.matches('^[A-Z0-9]+$');
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 4
+        && id.size() <= 64
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidQuestionMap(q) {
+      return q is map
+        && q.keys().hasAll(['id', 'question', 'options', 'correctIndex', 'explanation', 'subject'])
+        && q.keys().hasOnly(['id', 'question', 'options', 'correctIndex', 'explanation', 'subject', 'grade', 'difficulty'])
+        && q.id is string && q.id.size() >= 1 && q.id.size() <= 100
+        && q.question is string && q.question.size() >= 1 && q.question.size() <= 500
+        && q.options is list && q.options.size() >= 2 && q.options.size() <= 4
+        && q.options[0] is string && q.options[0].size() <= 200
+        && q.correctIndex is int && q.correctIndex >= 0 && q.correctIndex < q.options.size()
+        && q.explanation is string && q.explanation.size() <= 600
+        && q.subject is string && q.subject.size() >= 1 && q.subject.size() <= 60
+        && (!('grade' in q) || (q.grade is string && q.grade.size() <= 40))
+        && (!('difficulty' in q) || (q.difficulty is string && q.difficulty.size() <= 40));
+    }
+
+    function isValidRoom(data) {
+      return data is map
+        && data.keys().hasAll([
+          'code',
+          'hostId',
+          'mode',
+          'subject',
+          'grade',
+          'phase',
+          'questionIndex',
+          'totalQuestions',
+          'roundSeconds',
+          'questionStartedAtMs',
+          'questions',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'code',
+          'hostId',
+          'mode',
+          'subject',
+          'grade',
+          'phase',
+          'questionIndex',
+          'totalQuestions',
+          'roundSeconds',
+          'questionStartedAtMs',
+          'questions',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidRoomCode(data.code)
+        && isValidId(data.hostId)
+        && data.mode in ['multipleChoice', 'trueFalse']
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 60
+        && data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 40
+        && data.phase in ['LOBBY', 'QUESTION', 'REVEAL', 'FINISHED']
+        && data.totalQuestions is int && data.totalQuestions >= 1 && data.totalQuestions <= 20
+        && data.questionIndex is int && data.questionIndex >= 0 && data.questionIndex < data.totalQuestions
+        && data.roundSeconds is int && data.roundSeconds >= 5 && data.roundSeconds <= 60
+        && data.questionStartedAtMs is number && data.questionStartedAtMs >= 0
+        && data.questions is list && data.questions.size() >= 1 && data.questions.size() <= 20
+        && data.questions.size() == data.totalQuestions
+        && isValidQuestionMap(data.questions[0])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoomPlayer(data) {
+      return data is map
+        && data.keys().hasAll([
+          'id',
+          'name',
+          'className',
+          'score',
+          'correctCount',
+          'lastQuestionIndex',
+          'lastPick',
+          'lastPoints',
+          'connected',
+          'joinedAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'name',
+          'className',
+          'score',
+          'correctCount',
+          'lastQuestionIndex',
+          'lastPick',
+          'lastPoints',
+          'connected',
+          'joinedAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.className is string && data.className.size() <= 40
+        && data.score is int && data.score >= 0 && data.score <= 100000
+        && data.correctCount is int && data.correctCount >= 0 && data.correctCount <= 50
+        && data.lastQuestionIndex is int && data.lastQuestionIndex >= -1 && data.lastQuestionIndex <= 50
+        && data.lastPick is int && data.lastPick >= -1 && data.lastPick <= 3
+        && data.lastPoints is int && data.lastPoints >= 0 && data.lastPoints <= 5000
+        && data.connected is bool
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Classroom invite-code quiz rooms (no PII stored; listing disabled to prevent room scraping)
+    match /rooms/{roomCode} {
+      allow get: if isValidRoomCode(roomCode);
+      allow list: if false;
+
+      allow create: if isValidRoomCode(roomCode)
+        && isValidRoom(incoming())
+        && incoming().code == roomCode
+        && incoming().phase == 'LOBBY'
+        && incoming().questionIndex == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidRoomCode(roomCode)
+        && isValidRoom(incoming())
+        && incoming().code == existing().code
+        && incoming().hostId == existing().hostId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Advance phase or question pointer
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'phase',
+            'questionIndex',
+            'questionStartedAtMs',
+            'updatedAt'
+          ]) ||
+          // Action: Replace room deck (e.g., Gemini upgrade) or restart match
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'questions',
+            'totalQuestions',
+            'questionIndex',
+            'phase',
+            'questionStartedAtMs',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if false;
+
+      match /players/{playerId} {
+        allow get: if isValidRoomCode(roomCode) && isValidId(playerId);
+        allow list: if isValidRoomCode(roomCode);
+
+        allow create: if isValidRoomCode(roomCode)
+          && isValidId(playerId)
+          && isValidRoomPlayer(incoming())
+          && incoming().id == playerId
+          && incoming().score == 0
+          && incoming().correctCount == 0
+          && incoming().lastQuestionIndex == -1
+          && incoming().lastPick == -1
+          && incoming().lastPoints == 0
+          && incoming().joinedAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomCode));
+
+        allow update: if isValidRoomCode(roomCode)
+          && isValidId(playerId)
+          && isValidRoomPlayer(incoming())
+          && incoming().id == existing().id
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Rename / update class label in lobby
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'className',
+              'connected',
+              'updatedAt'
+            ]) ||
+            // Action: Submit answer / reset score on replay
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'score',
+              'correctCount',
+              'lastQuestionIndex',
+              'lastPick',
+              'lastPoints',
+              'connected',
+              'updatedAt'
+            ]) ||
+            // Action: Presence update
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'connected',
+              'updatedAt'
+            ])
+          );
+
+        allow delete: if isValidRoomCode(roomCode) && isValidId(playerId);
+      }
+    }
+  }
+}

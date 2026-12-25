@@ -1,0 +1,160 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Multiplayer Quiz Room",
+      "description": "Shared classroom quiz room state synchronized across devices by invite code without storing any PII.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 8,
+          "pattern": "^[A-Z0-9]+$"
+        },
+        "hostId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["multipleChoice", "trueFalse"]
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "grade": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "phase": {
+          "type": "string",
+          "enum": ["LOBBY", "QUESTION", "REVEAL", "FINISHED"]
+        },
+        "questionIndex": {
+          "type": "integer",
+          "description": "Current active zero-based question index."
+        },
+        "totalQuestions": {
+          "type": "integer",
+          "description": "Total number of questions in the room deck (1..20)."
+        },
+        "roundSeconds": {
+          "type": "integer",
+          "description": "Seconds per question round (5..60)."
+        },
+        "questionStartedAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when the current question started."
+        },
+        "questions": {
+          "type": "array",
+          "description": "Bounded list (1..20) of quiz question objects for this room."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "code",
+        "hostId",
+        "mode",
+        "subject",
+        "grade",
+        "phase",
+        "questionIndex",
+        "totalQuestions",
+        "roundSeconds",
+        "questionStartedAtMs",
+        "questions",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomPlayer": {
+      "title": "Multiplayer Room Player",
+      "description": "Participant display nickname, optional class label, and quiz score inside a specific room (no PII).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "className": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "score": {
+          "type": "integer",
+          "description": "Cumulative score in this room (0..100000)."
+        },
+        "correctCount": {
+          "type": "integer",
+          "description": "Number of correct answers (0..50)."
+        },
+        "lastQuestionIndex": {
+          "type": "integer",
+          "description": "Last answered question index (-1..50)."
+        },
+        "lastPick": {
+          "type": "integer",
+          "description": "Option index picked for lastQuestionIndex (-1..3)."
+        },
+        "lastPoints": {
+          "type": "integer",
+          "description": "Points earned on last answer (0..5000)."
+        },
+        "connected": {
+          "type": "boolean"
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "className",
+        "score",
+        "correctCount",
+        "lastQuestionIndex",
+        "lastPick",
+        "lastPoints",
+        "connected",
+        "joinedAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/Room" },
+      "description": "Active invite-code quiz rooms synchronized in real time across devices."
+    },
+    "/rooms/{roomCode}/players/{playerId}": {
+      "schema": { "$ref": "#/entities/RoomPlayer" },
+      "description": "Participants belonging to a specific quiz room."
+    }
+  }
+}
