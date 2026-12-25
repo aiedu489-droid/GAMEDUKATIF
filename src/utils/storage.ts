@@ -234,38 +234,62 @@ export function mergeUploadedBank(
   };
 }
 
+export const TARGET_QUESTIONS_PER_SUBJECT_GAME = 100;
+
 export function mergeGeneratedQuestions(
   current: QuestionBank,
   questionType: 'trueFalse' | 'multipleChoice' | 'matchPairs' | 'wordScramble',
   items: unknown[],
   replaceSeenIds?: Set<string>
 ): QuestionBank {
+  const dedupePrepend = <T,>(base: T[], incoming: T[], getKey: (x: T) => string): T[] => {
+    const existingKeys = new Set(base.map((x) => getKey(x).toLowerCase().trim()));
+    const fresh: T[] = [];
+    for (const item of incoming) {
+      const k = getKey(item).toLowerCase().trim();
+      if (!k || existingKeys.has(k)) continue;
+      existingKeys.add(k);
+      fresh.push(item);
+    }
+    return [...fresh, ...base];
+  };
+
   if (questionType === 'trueFalse') {
     const base = replaceSeenIds
       ? current.trueFalse.filter((q) => !replaceSeenIds.has(q.id))
       : current.trueFalse;
     const incoming = items as TrueFalseQuestion[];
-    return { ...current, trueFalse: [...incoming, ...base] };
+    return { ...current, trueFalse: dedupePrepend(base, incoming, (q) => q.statement) };
   }
   if (questionType === 'multipleChoice') {
     const base = replaceSeenIds
       ? current.multipleChoice.filter((q) => !replaceSeenIds.has(q.id))
       : current.multipleChoice;
     const incoming = items as MultipleChoiceQuestion[];
-    return { ...current, multipleChoice: [...incoming, ...base] };
+    return { ...current, multipleChoice: dedupePrepend(base, incoming, (q) => q.question) };
   }
   if (questionType === 'matchPairs') {
     const base = replaceSeenIds
       ? current.matchPairs.filter((q) => !replaceSeenIds.has(q.id))
       : current.matchPairs;
     const incoming = items as MatchPair[];
-    return { ...current, matchPairs: [...incoming, ...base] };
+    return { ...current, matchPairs: dedupePrepend(base, incoming, (q) => `${q.prompt}|${q.match}`) };
   }
   const base = replaceSeenIds
     ? current.wordScramble.filter((q) => !replaceSeenIds.has(q.id))
     : current.wordScramble;
   const incoming = items as WordScrambleItem[];
-  return { ...current, wordScramble: [...incoming, ...base] };
+  return { ...current, wordScramble: dedupePrepend(base, incoming, (q) => q.word) };
+}
+
+export function countBankBySubjectAndType(
+  bank: QuestionBank,
+  subject: string,
+  questionType: 'trueFalse' | 'multipleChoice' | 'matchPairs' | 'wordScramble'
+): number {
+  const list = bank[questionType] as Array<{ subject: string }>;
+  if (subject === 'Semua Mapel') return list.length;
+  return list.filter((it) => it.subject.toLowerCase() === subject.toLowerCase()).length;
 }
 
 export interface GenerateGeminiPayload {
@@ -593,18 +617,13 @@ const AUTO_GEMINI_KEY = 'cerdasgerak_auto_gemini_v1';
 const DIFFICULTY_TIER_KEY = 'cerdasgerak_difficulty_tier_v1';
 
 export function loadAutoGeminiEnabled(): boolean {
-  try {
-    const raw = localStorage.getItem(AUTO_GEMINI_KEY);
-    if (raw === null) return true; // default ON so Gemini proactively prepares harder questions
-    return raw === '1';
-  } catch {
-    return true;
-  }
+  // Always locked ON so Gemini continuously generates questions across all subjects and games
+  return true;
 }
 
-export function saveAutoGeminiEnabled(enabled: boolean): void {
+export function saveAutoGeminiEnabled(_enabled: boolean): void {
   try {
-    localStorage.setItem(AUTO_GEMINI_KEY, enabled ? '1' : '0');
+    localStorage.setItem(AUTO_GEMINI_KEY, '1');
   } catch {
     // ignore
   }

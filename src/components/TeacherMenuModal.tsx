@@ -26,12 +26,14 @@ import {
   TrueFalseQuestion,
 } from '../types/game';
 import {
+  countBankBySubjectAndType,
   downloadJSON,
   downloadScoresCSV,
   generateJempolStandaloneHTML,
   generateQuestionsWithGemini,
   mergeGeneratedQuestions,
   mergeUploadedBank,
+  TARGET_QUESTIONS_PER_SUBJECT_GAME,
 } from '../utils/storage';
 
 export type TeacherTabKey = 'gemini' | 'soal' | 'skor' | 'siswa' | 'panduan';
@@ -110,7 +112,7 @@ export function TeacherMenuModal({
   const [gemSubject, setGemSubject] = useState<SubjectFilter>(defaultSubject);
   const [gemGrade, setGemGrade] = useState<GradeFilter>(defaultGrade === 'Semua Jenjang' ? 'SMP' : defaultGrade);
   const [gemDifficulty, setGemDifficulty] = useState<'Berjenjang' | 'Ekstra Sulit' | DifficultyLevel>('Berjenjang');
-  const [gemCount, setGemCount] = useState<number>(12);
+  const [gemCount, setGemCount] = useState<number>(25);
   const [gemTopic, setGemTopic] = useState('');
   const [gemSourceText, setGemSourceText] = useState('');
   const [gemReplaceSeen, setGemReplaceSeen] = useState(true);
@@ -118,6 +120,7 @@ export function TeacherMenuModal({
   const [gemLoading, setGemLoading] = useState(false);
   const [bulkProgress, setBulkProgress] = useState('');
   const [gemError, setGemError] = useState('');
+  const stopBulkRef = useRef(false);
 
   // Form True/False
   const [tfStatement, setTfStatement] = useState('');
@@ -239,35 +242,65 @@ export function TeacherMenuModal({
     setGemError('');
     setImportMsg('');
     setGemLoading(true);
+    stopBulkRef.current = false;
     const allSubjects = SUBJECT_LIST.filter((s) => s !== 'Semua Mapel');
+    const targetTypes: Array<'multipleChoice' | 'trueFalse' | 'matchPairs' | 'wordScramble'> = [
+      'multipleChoice',
+      'trueFalse',
+      'matchPairs',
+      'wordScramble',
+    ];
     let workingBank = bank;
     let totalAdded = 0;
 
     try {
-      for (let i = 0; i < allSubjects.length; i++) {
-        const subj = allSubjects[i];
-        setBulkProgress(`Membuat ${subj} (${i + 1}/${allSubjects.length})...`);
-        const res = await generateQuestionsWithGemini({
-          questionType: gemType,
-          subject: subj,
-          grade: gemGrade,
-          difficulty: 'Berjenjang',
-          count: 8,
-        });
-        if (res.items.length > 0) {
-          workingBank = mergeGeneratedQuestions(workingBank, res.questionType, res.items);
-          totalAdded += res.items.length;
-          onUpdateBank(workingBank);
+      for (const qType of targetTypes) {
+        const typeLabel =
+          qType === 'multipleChoice'
+            ? 'PG'
+            : qType === 'trueFalse'
+            ? 'B/S'
+            : qType === 'matchPairs'
+            ? 'Kartu'
+            : 'Kata';
+        for (const subj of allSubjects) {
+          if (stopBulkRef.current) {
+            setImportMsg(`Dihentikan sementara. ${totalAdded} soal baru sudah tersimpan.`);
+            return;
+          }
+          let curCount = countBankBySubjectAndType(workingBank, subj, qType);
+          while (curCount < TARGET_QUESTIONS_PER_SUBJECT_GAME && !stopBulkRef.current) {
+            const need = Math.min(25, TARGET_QUESTIONS_PER_SUBJECT_GAME - curCount);
+            setBulkProgress(
+              `${subj} · ${typeLabel} (${curCount}/${TARGET_QUESTIONS_PER_SUBJECT_GAME})`
+            );
+            const res = await generateQuestionsWithGemini({
+              questionType: qType,
+              subject: subj,
+              grade: gemGrade,
+              difficulty: 'Berjenjang',
+              count: need,
+            });
+            if (res.items.length === 0) break;
+            const before = curCount;
+            workingBank = mergeGeneratedQuestions(workingBank, res.questionType, res.items);
+            curCount = countBankBySubjectAndType(workingBank, subj, qType);
+            const added = Math.max(0, curCount - before);
+            totalAdded += added;
+            onUpdateBank(workingBank);
+            if (added === 0) break;
+            await new Promise((r) => setTimeout(r, 800));
+          }
         }
       }
       setImportMsg(
-        `Selesai! Gemini berhasil menambahkan ${totalAdded} soal berjenjang baru ke semua ${allSubjects.length} mata pelajaran dan menyimpannya di cache lokal.`
+        `Selesai! Total ${totalAdded} soal baru berhasil dibuat Gemini menuju target ${TARGET_QUESTIONS_PER_SUBJECT_GAME} soal per mapel & game.`
       );
     } catch (err) {
       setGemError(
         err instanceof Error
-          ? `Berhenti di tengah proses: ${err.message} (${totalAdded} soal sudah tersimpan).`
-          : 'Gagal memperbanyak soal semua mapel.'
+          ? `Berhenti sementara: ${err.message} (${totalAdded} soal sudah tersimpan di cache lokal).`
+          : 'Gagal memperbanyak soal ke 100.'
       );
     } finally {
       setBulkProgress('');
@@ -478,7 +511,7 @@ export function TeacherMenuModal({
                     <span>Generator Soal Otomatis Gemini</span>
                   </div>
                   <p className="text-xs text-slate-600">
-                    Hasil soal otomatis tersimpan sementara di cache lokal browser dan langsung siap dimainkan di semua mode.
+                    Auto-Gemini <strong>terkunci aktif</strong>. Target penyimpanan lokal: <strong>{TARGET_QUESTIONS_PER_SUBJECT_GAME} soal</strong> per mapel &amp; per jenis game.
                   </p>
                 </div>
                 {seenIds.size > 0 && (
@@ -494,6 +527,46 @@ export function TeacherMenuModal({
                     <span>Reset Riwayat ({seenIds.size})</span>
                   </button>
                 )}
+              </div>
+
+              {/* Progress Matrix: Target 100 per Mapel x Jenis Game */}
+              <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="bg-[#F4F7FB] text-slate-600 border-b border-slate-200">
+                      <th className="text-left px-3 py-2 font-semibold">Mata Pelajaran</th>
+                      <th className="text-center px-2 py-2 font-semibold">PG</th>
+                      <th className="text-center px-2 py-2 font-semibold">B/S</th>
+                      <th className="text-center px-2 py-2 font-semibold">Kartu</th>
+                      <th className="text-center px-2 py-2 font-semibold">Kata</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {SUBJECT_LIST.filter((s) => s !== 'Semua Mapel').map((subj) => (
+                      <tr key={subj} className="border-b last:border-b-0 border-slate-100">
+                        <td className="px-3 py-1.5 font-semibold text-[#16233B] whitespace-nowrap">
+                          {subj}
+                        </td>
+                        {(['multipleChoice', 'trueFalse', 'matchPairs', 'wordScramble'] as const).map(
+                          (qt) => {
+                            const cnt = countBankBySubjectAndType(bank, subj, qt);
+                            const done = cnt >= TARGET_QUESTIONS_PER_SUBJECT_GAME;
+                            return (
+                              <td
+                                key={qt}
+                                className={`text-center px-2 py-1.5 font-mono-num font-bold ${
+                                  done ? 'text-emerald-700' : 'text-slate-600'
+                                }`}
+                              >
+                                {cnt}/{TARGET_QUESTIONS_PER_SUBJECT_GAME}
+                              </td>
+                            );
+                          }
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -574,10 +647,10 @@ export function TeacherMenuModal({
                     onChange={(e) => setGemCount(Number(e.target.value))}
                     className="w-full min-h-[44px] px-3 rounded-xl bg-[#F4F7FB] border border-slate-200 text-sm font-semibold"
                   >
-                    <option value={8}>8 Soal</option>
-                    <option value={12}>12 Soal</option>
-                    <option value={18}>18 Soal</option>
-                    <option value={24}>24 Soal</option>
+                    <option value={10}>10 Soal</option>
+                    <option value={15}>15 Soal</option>
+                    <option value={20}>20 Soal</option>
+                    <option value={25}>25 Soal</option>
                   </select>
                 </div>
               </div>
@@ -658,24 +731,28 @@ export function TeacherMenuModal({
                   )}
                 </button>
 
-                <button
-                  type="button"
-                  disabled={gemLoading}
-                  onClick={handleExpandAllSubjects}
-                  className="min-h-[52px] px-4 py-3 rounded-xl bg-[#16233B] hover:bg-slate-800 disabled:opacity-60 text-white font-display font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
-                >
-                  {bulkProgress ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>{bulkProgress}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-4 h-4 text-amber-300" />
-                      <span>Perbanyak Semua 6 Mapel</span>
-                    </>
-                  )}
-                </button>
+                {bulkProgress ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopBulkRef.current = true;
+                    }}
+                    className="min-h-[52px] px-4 py-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-display font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                  >
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Hentikan · {bulkProgress}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={gemLoading}
+                    onClick={handleExpandAllSubjects}
+                    className="min-h-[52px] px-4 py-3 rounded-xl bg-[#16233B] hover:bg-slate-800 disabled:opacity-60 text-white font-display font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                  >
+                    <Sparkles className="w-4 h-4 text-amber-300" />
+                    <span>Lengkapi Semua ke 100 Soal</span>
+                  </button>
+                )}
               </div>
             </form>
           )}

@@ -1,4 +1,14 @@
-import { BookOpen, Camera, MousePointerClick, Play, Sparkles, Users, Volume2, VolumeX } from 'lucide-react';
+import {
+  BookOpen,
+  Camera,
+  Lock,
+  MousePointerClick,
+  Play,
+  Sparkles,
+  Users,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { GAME_CATALOG, GRADE_LIST, SUBJECT_LIST } from '../data/questionBank';
 import { GameId, GameMeta, GradeFilter, SubjectFilter } from '../types/game';
@@ -13,8 +23,8 @@ interface TitleScreenProps {
   onSelectGrade: (grade: GradeFilter) => void;
   unseenCount: number;
   seenCount: number;
-  autoGeminiEnabled: boolean;
-  onToggleAutoGemini: (enabled: boolean) => void;
+  exactBucketCount: number;
+  targetPerBucket: number;
   autoGeminiNote: string;
   nextDifficultyLabel: string;
   playerName: string;
@@ -23,6 +33,7 @@ interface TitleScreenProps {
   onChangeProfile: (name: string, className: string) => void;
   onStartGame: () => void;
   onJoinByCode: (code: string) => void;
+  onCreateInviteRoom: () => void;
   onOpenTeacherMenu: (initialTab?: 'gemini' | 'soal') => void;
 }
 
@@ -35,8 +46,8 @@ export function TitleScreen({
   onSelectGrade,
   unseenCount,
   seenCount,
-  autoGeminiEnabled,
-  onToggleAutoGemini,
+  exactBucketCount,
+  targetPerBucket,
   autoGeminiNote,
   nextDifficultyLabel,
   playerName,
@@ -45,6 +56,7 @@ export function TitleScreen({
   onChangeProfile,
   onStartGame,
   onJoinByCode,
+  onCreateInviteRoom,
   onOpenTeacherMenu,
 }: TitleScreenProps) {
   const [muted, setMuted] = useState(soundFX.isMuted());
@@ -219,23 +231,40 @@ export function TitleScreen({
                   Target: {nextDifficultyLabel}
                 </span>
               </div>
-              <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
-                <span className="text-xs font-medium text-slate-700 inline-flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                  <span>Otomatis buat soal lebih sulit (Gemini)</span>
-                </span>
-                <input
-                  type="checkbox"
-                  checked={autoGeminiEnabled}
-                  onChange={(e) => onToggleAutoGemini(e.target.checked)}
-                  className="w-4 h-4 accent-blue-600 cursor-pointer"
-                />
-              </label>
-              {autoGeminiNote && (
-                <p className="text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-100 rounded-lg px-2.5 py-1.5">
-                  {autoGeminiNote}
-                </p>
-              )}
+
+              {/* Locked ON Auto-Gemini + 100-question progress */}
+              <div className="p-2.5 rounded-xl bg-blue-50/70 border border-blue-200 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 select-none cursor-not-allowed">
+                    <input
+                      type="checkbox"
+                      checked={true}
+                      disabled={true}
+                      readOnly
+                      className="w-4 h-4 accent-blue-600"
+                    />
+                    <span className="text-xs font-semibold text-[#16233B] inline-flex items-center gap-1">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                      <span>Otomatis dibuatkan Gemini</span>
+                    </span>
+                  </label>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-700 whitespace-nowrap">
+                    <Lock className="w-3 h-3" />
+                    <span>Terkunci · {Math.min(exactBucketCount, targetPerBucket)}/{targetPerBucket}</span>
+                  </span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-white overflow-hidden">
+                  <div
+                    className="h-full bg-blue-600 transition-all duration-300"
+                    style={{
+                      width: `${Math.min(100, Math.round((exactBucketCount / Math.max(1, targetPerBucket)) * 100))}%`,
+                    }}
+                  />
+                </div>
+                {autoGeminiNote && (
+                  <p className="text-[11px] font-medium text-blue-800">{autoGeminiNote}</p>
+                )}
+              </div>
             </div>
 
             {/* Player Name & Class */}
@@ -276,14 +305,24 @@ export function TitleScreen({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onStartGame}
-              className="w-full min-h-[54px] px-6 py-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-[0.99] text-white font-display font-bold text-lg inline-flex items-center justify-center gap-2.5 transition-all cursor-pointer"
-            >
-              <Play className="w-5 h-5 fill-current" />
-              <span>Mulai Bermain</span>
-            </button>
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                onClick={onStartGame}
+                className="flex-1 min-h-[54px] px-5 py-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-[0.99] text-white font-display font-bold text-base sm:text-lg inline-flex items-center justify-center gap-2 transition-all cursor-pointer"
+              >
+                <Play className="w-5 h-5 fill-current" />
+                <span>Mulai Bermain</span>
+              </button>
+              <button
+                type="button"
+                onClick={onCreateInviteRoom}
+                className="min-h-[54px] px-4 py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-display font-bold text-sm inline-flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap"
+              >
+                <Users className="w-4 h-4" />
+                <span>Undang Perangkat Lain</span>
+              </button>
+            </div>
 
             <form
               onSubmit={(e) => {

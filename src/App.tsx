@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ResultModal } from './components/ResultModal';
 import { TeacherMenuModal, TeacherTabKey } from './components/TeacherMenuModal';
 import { TitleScreen } from './components/TitleScreen';
@@ -14,7 +14,7 @@ import { SusunKataGame } from './components/games/SusunKataGame';
 import { TangkapGame } from './components/games/TangkapGame';
 import { TulisUdaraGame } from './components/games/TulisUdaraGame';
 import { UlarTanggaGame } from './components/games/UlarTanggaGame';
-import { filterBySubjectAndGrade, GAME_CATALOG } from './data/questionBank';
+import { filterBySubjectAndGrade, GAME_CATALOG, SUBJECT_LIST } from './data/questionBank';
 import {
   CacheMetadata,
   GameId,
@@ -30,9 +30,9 @@ import {
   clearScores,
   clearSeenQuestionIds,
   computeCacheMeta,
+  countBankBySubjectAndType,
   generateQuestionsWithGemini,
   getNextGeminiDifficulty,
-  loadAutoGeminiEnabled,
   loadCacheMeta,
   loadDifficultyTiers,
   loadPlayerProfile,
@@ -43,14 +43,59 @@ import {
   markQuestionsSeen,
   mergeGeneratedQuestions,
   resetQuestionBank,
-  saveAutoGeminiEnabled,
   savePlayerProfile,
   saveQuestionBank,
   saveScoreRecord,
   saveStudents,
+  TARGET_QUESTIONS_PER_SUBJECT_GAME,
 } from './utils/storage';
 
 type ShellState = 'TITLE' | 'PLAYING' | 'RESULT';
+type GenQuestionType = 'trueFalse' | 'multipleChoice' | 'matchPairs' | 'wordScramble';
+
+const ALL_GEN_TYPES: GenQuestionType[] = [
+  'multipleChoice',
+  'trueFalse',
+  'matchPairs',
+  'wordScramble',
+];
+
+const GEN_TYPE_LABELS: Record<GenQuestionType, string> = {
+  multipleChoice: 'PG',
+  trueFalse: 'B/S',
+  matchPairs: 'Kartu',
+  wordScramble: 'Kata',
+};
+
+function getExcludeTextsForBucket(
+  snapshot: QuestionBank,
+  subject: string,
+  qType: GenQuestionType
+): string[] {
+  const matchSubj = (s: string) => s.toLowerCase() === subject.toLowerCase();
+  if (qType === 'trueFalse') {
+    return snapshot.trueFalse
+      .filter((q) => matchSubj(q.subject))
+      .map((q) => q.statement)
+      .slice(0, 60);
+  }
+  if (qType === 'multipleChoice') {
+    return snapshot.multipleChoice
+      .filter((q) => matchSubj(q.subject))
+      .map((q) => q.question)
+      .slice(0, 60);
+  }
+  if (qType === 'matchPairs') {
+    return snapshot.matchPairs
+      .filter((q) => matchSubj(q.subject))
+      .map((q) => `${q.prompt} - ${q.match}`)
+      .slice(0, 60);
+  }
+  return snapshot.wordScramble
+    .filter((q) => matchSubj(q.subject))
+    .map((q) => q.word)
+    .slice(0, 60);
+}
 
 export default function App() {
   const initialProfile = loadPlayerProfile();
@@ -67,6 +112,7 @@ export default function App() {
 
   const [shellState, setShellState] = useState<ShellState>(hasInviteRoom ? 'PLAYING' : 'TITLE');
   const [pendingJoinCode, setPendingJoinCode] = useState(initialInviteCode);
+  const [autoCreateRoom, setAutoCreateRoom] = useState(false);
   const [selectedGameId, setSelectedGameId] = useState<GameId>(
     hasInviteRoom ? 'multiplayer-room' : 'jempol'
   );
@@ -88,9 +134,7 @@ export default function App() {
   const [students, setStudents] = useState<string[]>(() => loadStudents());
 
   const [lastResult, setLastResult] = useState<GameResult | null>(null);
-  const [autoGeminiEnabled, setAutoGeminiEnabled] = useState<boolean>(() =>
-    loadAutoGeminiEnabled()
-  );
+  const autoGeminiEnabled = true;
   const [difficultyTiers, setDifficultyTiers] = useState<Record<string, number>>(() =>
     loadDifficultyTiers()
   );
@@ -100,12 +144,183 @@ export default function App() {
   const [refreshError, setRefreshError] = useState('');
   const [teacherOpen, setTeacherOpen] = useState(false);
   const [teacherTab, setTeacherTab] = useState<TeacherTabKey>('gemini');
+  const autoSeedStartedRef = useRef(false);
+  const latestBankRef = useRef<QuestionBank>(bank);
+
+  useEffect(() => {
+    latestBankRef.current = bank;
+  }, [bank]);
 
   useEffect(() => {
     if (hasInviteRoom) {
       setSelectedGameId('multiplayer-room');
     }
   }, [hasInviteRoom]);
+
+  const activeRefreshType = useMemo<GenQuestionType>(() => {
+    switch (selectedGameId) {
+      case 'jempol':
+      case 'miring-kepala':
+      case 'pindah-zona':
+      case 'ular-tangga':
+        return 'trueFalse';
+      case 'cocok-kartu':
+        return 'matchPairs';
+      case 'susun-kata':
+        return 'wordScramble';
+      default:
+        return 'multipleChoice';
+    }
+  }, [selectedGameId]);
+
+  // Locked Auto-Gemini queue: fill all 6 subjects x 4 game types toward 100 unique questions each
+  useEffect(() => {
+    if (autoSeedStartedRef.current) return;
+    autoSeedStartedRef.current = true;
+
+    let cancelled = false;
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        window.setTimeout(resolve, ms);
+      });
+
+    const fillAllBuckets = async () => {
+      try {
+        const healthRes = await fetch('/api/health');
+        if (!healthRes.ok) return;
+        const health = (await healthRes.json().catch(() => ({}))) as { geminiReady?: boolean };
+        if (!health.geminiReady || cancelled) return;
+      } catch {
+        return;
+      }
+
+      const subjects = SUBJECT_LIST.filter((s) => s !== 'Semua Mapel');
+      const orderedSubjects =
+        selectedSubject !== 'Semua Mapel'
+          ? [selectedSubject, ...subjects.filter((s) => s !== selectedSubject)]
+          : subjects;
+      const orderedTypes: GenQuestionType[] = [
+        activeRefreshType,
+        ...ALL_GEN_TYPES.filter((t) => t !== activeRefreshType),
+      ];
+
+      const queue: Array<{ subject: string; questionType: GenQuestionType }> = [];
+      for (const questionType of orderedTypes) {
+        for (const subject of orderedSubjects) {
+          queue.push({ subject, questionType });
+        }
+      }
+
+      let allFull = true;
+      let totalAdded = 0;
+
+      for (const target of queue) {
+        if (cancelled) return;
+        let curCount = countBankBySubjectAndType(
+          latestBankRef.current,
+          target.subject,
+          target.questionType
+        );
+        if (curCount >= TARGET_QUESTIONS_PER_SUBJECT_GAME) continue;
+
+        allFull = false;
+        while (curCount < TARGET_QUESTIONS_PER_SUBJECT_GAME && !cancelled) {
+          const need = Math.min(25, TARGET_QUESTIONS_PER_SUBJECT_GAME - curCount);
+          setAutoGeminiNote(
+            `Gemini menyiapkan ${target.subject} · ${GEN_TYPE_LABELS[target.questionType]} (${curCount}/${TARGET_QUESTIONS_PER_SUBJECT_GAME})...`
+          );
+          try {
+            const excludeStatements = getExcludeTextsForBucket(
+              latestBankRef.current,
+              target.subject,
+              target.questionType
+            );
+            const res = await generateQuestionsWithGemini({
+              questionType: target.questionType,
+              subject: target.subject,
+              grade: selectedGrade,
+              difficulty: 'Berjenjang',
+              count: need,
+              excludeStatements,
+            });
+            if (cancelled) return;
+
+            let addedInBatch = 0;
+            let afterCount = curCount;
+            if (res.items.length > 0) {
+              const beforeSnapshot = latestBankRef.current;
+              const merged = mergeGeneratedQuestions(
+                beforeSnapshot,
+                res.questionType,
+                res.items
+              );
+              addedInBatch =
+                merged[res.questionType].length - beforeSnapshot[res.questionType].length;
+              afterCount = countBankBySubjectAndType(
+                merged,
+                target.subject,
+                target.questionType
+              );
+              if (addedInBatch > 0) {
+                totalAdded += addedInBatch;
+                setBank((prev) => {
+                  const next = mergeGeneratedQuestions(prev, res.questionType, res.items);
+                  latestBankRef.current = next;
+                  saveQuestionBank(next);
+                  setCacheMeta(computeCacheMeta(next));
+                  return next;
+                });
+              }
+            }
+
+            if (addedInBatch === 0) {
+              break;
+            }
+            curCount = afterCount;
+            setAutoGeminiNote(
+              `Gemini menyiapkan ${target.subject} · ${GEN_TYPE_LABELS[target.questionType]} (${curCount}/${TARGET_QUESTIONS_PER_SUBJECT_GAME})...`
+            );
+          } catch (err) {
+            if (!cancelled) {
+              const msg = err instanceof Error ? err.message : '';
+              setAutoGeminiNote(
+                msg
+                  ? `Auto-Gemini jeda (tersimpan +${totalAdded}): ${msg}`
+                  : `Auto-Gemini dijeda sementara (tersimpan +${totalAdded} soal).`
+              );
+            }
+            return;
+          }
+
+          if (curCount < TARGET_QUESTIONS_PER_SUBJECT_GAME && !cancelled) {
+            await sleep(1000);
+          }
+        }
+      }
+
+      if (!cancelled) {
+        if (allFull) {
+          setAutoGeminiNote(
+            `Semua 6 mapel × 4 jenis game sudah lengkap ${TARGET_QUESTIONS_PER_SUBJECT_GAME} soal!`
+          );
+        } else if (totalAdded > 0) {
+          setAutoGeminiNote(
+            `Selesai! Gemini menambahkan +${totalAdded} soal unik ke cache lokal.`
+          );
+        }
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      void fillAllBuckets();
+    }, 900);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const activeMeta = GAME_CATALOG.find((g) => g.id === selectedGameId) ?? GAME_CATALOG[0];
 
@@ -195,31 +410,14 @@ export default function App() {
     [selectedSubject, difficultyTiers]
   );
 
-  const handleToggleAutoGemini = (enabled: boolean) => {
-    setAutoGeminiEnabled(enabled);
-    saveAutoGeminiEnabled(enabled);
-    setAutoGeminiNote(
-      enabled
-        ? 'Mode otomatis aktif: soal baru yang lebih sulit akan disiapkan oleh Gemini.'
-        : ''
-    );
-  };
-
-  const getActiveRefreshType = useCallback((): 'trueFalse' | 'multipleChoice' | 'matchPairs' | 'wordScramble' => {
-    switch (selectedGameId) {
-      case 'jempol':
-      case 'miring-kepala':
-      case 'pindah-zona':
-      case 'ular-tangga':
-        return 'trueFalse';
-      case 'cocok-kartu':
-        return 'matchPairs';
-      case 'susun-kata':
-        return 'wordScramble';
-      default:
-        return 'multipleChoice';
-    }
-  }, [selectedGameId]);
+  const exactBucketCount = useMemo(
+    () => countBankBySubjectAndType(bank, selectedSubject, activeRefreshType),
+    [bank, selectedSubject, activeRefreshType]
+  );
+  const targetPerBucket =
+    selectedSubject === 'Semua Mapel'
+      ? TARGET_QUESTIONS_PER_SUBJECT_GAME * 6
+      : TARGET_QUESTIONS_PER_SUBJECT_GAME;
 
   const runGeminiBatch = useCallback(
     async (
@@ -276,15 +474,18 @@ export default function App() {
           throw new Error('Gemini belum mengembalikan soal baru. Silakan coba lagi.');
         }
 
-        const nextBank = mergeGeneratedQuestions(
-          bank,
-          res.questionType,
-          res.items,
-          replaceSeen ? seenIds : undefined
-        );
-        setBank(nextBank);
-        saveQuestionBank(nextBank);
-        setCacheMeta(computeCacheMeta(nextBank));
+        setBank((prev) => {
+          const nextBank = mergeGeneratedQuestions(
+            prev,
+            res.questionType,
+            res.items,
+            replaceSeen ? seenIds : undefined
+          );
+          latestBankRef.current = nextBank;
+          saveQuestionBank(nextBank);
+          setCacheMeta(computeCacheMeta(nextBank));
+          return nextBank;
+        });
         const nextTiers = bumpDifficultyTier(selectedSubject);
         setDifficultyTiers(nextTiers);
 
@@ -319,14 +520,25 @@ export default function App() {
     setRefreshError('');
     setAutoRefreshNotice('');
     setPendingJoinCode('');
+    setAutoCreateRoom(false);
     setRunKey((k) => k + 1);
     setShellState('PLAYING');
 
     // If auto-Gemini is enabled and unseen pool is running low, quietly replenish harder questions in the background
     if (autoGeminiEnabled && unseenCount < 8 && !isRefreshingQuestions) {
-      const qType = getActiveRefreshType();
-      void runGeminiBatch(qType, false, false, nextDifficultyLabel);
+      void runGeminiBatch(activeRefreshType, false, false, nextDifficultyLabel);
     }
+  };
+
+  const handleCreateInviteRoom = () => {
+    setLastResult(null);
+    setRefreshError('');
+    setAutoRefreshNotice('');
+    setPendingJoinCode('');
+    setAutoCreateRoom(true);
+    setSelectedGameId('multiplayer-room');
+    setRunKey((k) => k + 1);
+    setShellState('PLAYING');
   };
 
   const handleQuickJoinRoom = (code: string) => {
@@ -335,6 +547,7 @@ export default function App() {
     setLastResult(null);
     setRefreshError('');
     setPendingJoinCode(clean);
+    setAutoCreateRoom(false);
     setSelectedGameId('multiplayer-room');
     setRunKey((k) => k + 1);
     setShellState('PLAYING');
@@ -342,6 +555,7 @@ export default function App() {
 
   const handleExitToTitle = () => {
     setPendingJoinCode('');
+    setAutoCreateRoom(false);
     try {
       const url = new URL(window.location.href);
       if (url.searchParams.has('room')) {
@@ -381,6 +595,7 @@ export default function App() {
   };
 
   const handleUpdateBank = (next: QuestionBank) => {
+    latestBankRef.current = next;
     setBank(next);
     saveQuestionBank(next);
     setCacheMeta(computeCacheMeta(next));
@@ -388,12 +603,14 @@ export default function App() {
 
   const handleResetBank = () => {
     const def = resetQuestionBank();
+    latestBankRef.current = def;
     setBank(def);
     setCacheMeta(computeCacheMeta(def));
   };
 
   const handleClearCustomCache = () => {
     const cleaned = clearCustomCachedQuestions(bank);
+    latestBankRef.current = cleaned;
     setBank(cleaned);
     setCacheMeta(computeCacheMeta(cleaned));
   };
@@ -446,6 +663,7 @@ export default function App() {
             students={students}
             seenIds={seenIds}
             initialJoinCode={pendingJoinCode}
+            autoCreateOnConnect={autoCreateRoom}
             onChangeProfile={handleProfileChange}
             onQuestionsSeen={handleQuestionsSeen}
             onFinish={handleFinishGame}
@@ -589,8 +807,8 @@ export default function App() {
           onSelectGrade={handleGradeChange}
           unseenCount={unseenCount}
           seenCount={seenCount}
-          autoGeminiEnabled={autoGeminiEnabled}
-          onToggleAutoGemini={handleToggleAutoGemini}
+          exactBucketCount={exactBucketCount}
+          targetPerBucket={targetPerBucket}
           autoGeminiNote={autoGeminiNote}
           nextDifficultyLabel={nextDifficultyLabel}
           playerName={playerName}
@@ -599,6 +817,7 @@ export default function App() {
           onChangeProfile={handleProfileChange}
           onStartGame={handleStartGame}
           onJoinByCode={handleQuickJoinRoom}
+          onCreateInviteRoom={handleCreateInviteRoom}
           onOpenTeacherMenu={(tab) => handleOpenTeacherMenu(tab ?? 'gemini')}
         />
       )}

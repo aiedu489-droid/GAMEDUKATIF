@@ -465,14 +465,14 @@ async function startServer() {
     const grade = String(body.grade || 'Semua Jenjang').trim().slice(0, 30);
     const difficulty = String(body.difficulty || 'Berjenjang').trim().slice(0, 20);
     const topic = String(body.topic || '').trim().slice(0, 120);
-    const count = Math.max(2, Math.min(24, Number(body.count) || 8));
+    const count = Math.max(2, Math.min(25, Number(body.count) || 10));
     const sourceText = String(body.sourceText || '').trim().slice(0, 12000);
 
     const excludeList = Array.isArray(body.excludeStatements)
       ? body.excludeStatements
           .map((s) => String(s || '').trim().slice(0, 140))
           .filter(Boolean)
-          .slice(0, 40)
+          .slice(0, 60)
       : [];
 
     const typeDescMap: Record<string, string> = {

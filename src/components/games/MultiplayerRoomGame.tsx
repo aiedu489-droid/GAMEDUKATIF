@@ -1,4 +1,18 @@
-import { Check, Copy, Crown, Loader2, Play, Share2, Sparkles, Users, Wifi, WifiOff } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  Crown,
+  Loader2,
+  MessageSquare,
+  Play,
+  QrCode,
+  Share2,
+  Sparkles,
+  Users,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
+import QRCode from 'qrcode';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { buildProgressiveDeck } from '../../data/questionBank';
 import {
@@ -24,6 +38,7 @@ interface MultiplayerRoomGameProps {
   students?: string[];
   seenIds: Set<string>;
   initialJoinCode?: string;
+  autoCreateOnConnect?: boolean;
   onChangeProfile: (name: string, className: string) => void;
   onQuestionsSeen: (ids: string[]) => void;
   onFinish: (result: GameResult) => void;
@@ -91,6 +106,7 @@ export function MultiplayerRoomGame({
   students = [],
   seenIds,
   initialJoinCode = '',
+  autoCreateOnConnect = false,
   onChangeProfile,
   onQuestionsSeen,
   onFinish,
@@ -123,6 +139,9 @@ export function MultiplayerRoomGame({
   const [joining, setJoining] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedInviteMsg, setCopiedInviteMsg] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [showQr, setShowQr] = useState(true);
   const [localPick, setLocalPick] = useState<number | null>(null);
   const [timeLeft, setTimeLeft] = useState(15);
   const [questionCount, setQuestionCount] = useState<5 | 10 | 15>(10);
@@ -139,6 +158,7 @@ export function MultiplayerRoomGame({
   const onQuestionsSeenRef = useRef(onQuestionsSeen);
   onQuestionsSeenRef.current = onQuestionsSeen;
   const autoJoinedRef = useRef(false);
+  const autoCreatedRef = useRef(false);
   const lastPhaseRef = useRef<string>('');
   const lastQIdxRef = useRef<number>(-1);
 
@@ -370,6 +390,74 @@ export function MultiplayerRoomGame({
       // ignore
     }
   };
+
+  const handleCopyInviteMessage = async () => {
+    if (!room) return;
+    const text = [
+      `Ayo gabung kuis ${room.subject} (${room.grade}) di CerdasGerak!`,
+      `Mode: ${room.mode === 'trueFalse' ? 'Benar / Salah' : 'Pilihan Ganda A–D'} (${room.totalQuestions} soal)`,
+      `Kode Undangan: ${room.code}`,
+      `Link Gabung: ${getInviteUrl()}`,
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedInviteMsg(true);
+      setTimeout(() => setCopiedInviteMsg(false), 2200);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (!room?.code) {
+      setQrDataUrl('');
+      return;
+    }
+    const url = `${window.location.origin}${window.location.pathname}?room=${room.code}`;
+    let active = true;
+    QRCode.toDataURL(url, {
+      width: 220,
+      margin: 1,
+      color: { dark: '#16233B', light: '#FFFFFF' },
+    })
+      .then((dataUrl) => {
+        if (active) setQrDataUrl(dataUrl);
+      })
+      .catch(() => {
+        if (active) setQrDataUrl('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [room?.code]);
+
+  useEffect(() => {
+    if (!autoCreateOnConnect || !wsConnected || room || urlRoom || autoCreatedRef.current) return;
+    autoCreatedRef.current = true;
+    const deck = buildProgressiveDeck(questions, seenIds, questionCount);
+    sendPayload({
+      type: 'room:create',
+      playerId,
+      playerName: localNameRef.current.trim() || 'Host',
+      className: localClassRef.current.trim(),
+      subject: selectedSubject,
+      grade: selectedGrade,
+      mode: 'multipleChoice',
+      questions: deck,
+    });
+  }, [
+    autoCreateOnConnect,
+    playerId,
+    questionCount,
+    questions,
+    room,
+    seenIds,
+    selectedGrade,
+    selectedSubject,
+    sendPayload,
+    urlRoom,
+    wsConnected,
+  ]);
 
   const handleShareInvite = async () => {
     if (!room) return;
@@ -663,62 +751,116 @@ export function MultiplayerRoomGame({
         {/* Lobby */}
         {room && room.phase === 'LOBBY' && (
           <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
-              <div className="space-y-2">
-                <p className="text-xs font-semibold text-slate-500">
-                  {room.mode === 'trueFalse' ? 'Benar / Salah' : 'Pilihan Ganda A–D'} · {room.subject} · {room.grade} · {room.totalQuestions} Soal Berjenjang
-                </p>
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <span className="font-mono-num text-3xl sm:text-4xl font-extrabold tracking-widest text-blue-600 bg-blue-50 border border-blue-200 px-4 py-1.5 rounded-xl">
-                    {room.code}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleCopyCodeOnly}
-                    className="px-3 py-2 min-h-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {copiedCode ? (
-                      <Check className="w-4 h-4 text-emerald-600" />
-                    ) : (
-                      <Copy className="w-4 h-4" />
-                    )}
-                    <span>{copiedCode ? 'Kode Tersalin' : 'Salin Kode'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleCopyInviteLink}
-                    className="px-3 py-2 min-h-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {copiedLink ? (
-                      <Check className="w-4 h-4 text-emerald-600" />
-                    ) : (
-                      <Copy className="w-4 h-4" />
-                    )}
-                    <span>{copiedLink ? 'Link Tersalin' : 'Salin Link'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleShareInvite}
-                    className="px-3 py-2 min-h-[40px] rounded-xl bg-[#16233B] hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Share2 className="w-4 h-4" />
-                    <span>Bagikan</span>
-                  </button>
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-5 pb-5 border-b border-slate-100">
+              <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4">
+                {showQr && qrDataUrl && (
+                  <div className="bg-white p-2 rounded-xl border border-slate-200 shrink-0 text-center">
+                    <img
+                      src={qrDataUrl}
+                      alt={`QR Code undangan room ${room.code}`}
+                      className="w-28 h-28 sm:w-32 sm:h-32 block"
+                    />
+                    <span className="text-[10px] font-semibold text-slate-500 mt-1 block">
+                      Scan dari HP lain
+                    </span>
+                  </div>
+                )}
+
+                <div className="space-y-2.5">
+                  <p className="text-xs font-semibold text-slate-500">
+                    {room.mode === 'trueFalse' ? 'Benar / Salah' : 'Pilihan Ganda A–D'} · {room.subject} · {room.grade} · {room.totalQuestions} Soal Berjenjang
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono-num text-3xl sm:text-4xl font-extrabold tracking-widest text-blue-600 bg-blue-50 border border-blue-200 px-4 py-1.5 rounded-xl">
+                      {room.code}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowQr((s) => !s)}
+                      className="px-2.5 py-2 min-h-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <QrCode className="w-4 h-4" />
+                      <span>{showQr ? 'Tutup QR' : 'QR Code'}</span>
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleCopyCodeOnly}
+                      className="px-3 py-2 min-h-[38px] rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {copiedCode ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedCode ? 'Kode Tersalin' : 'Salin Kode'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCopyInviteLink}
+                      className="px-3 py-2 min-h-[38px] rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {copiedLink ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedLink ? 'Link Tersalin' : 'Salin Link'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCopyInviteMessage}
+                      className="px-3 py-2 min-h-[38px] rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {copiedInviteMsg ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <MessageSquare className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedInviteMsg ? 'Pesan Tersalin' : 'Salin Pesan Undangan'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleShareInvite}
+                      className="px-3 py-2 min-h-[38px] rounded-xl bg-[#16233B] hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      <span>Bagikan</span>
+                    </button>
+                  </div>
+
+                  <p className="text-xs text-slate-600">
+                    Pemain lain bisa <strong>scan QR</strong>, membuka link undangan, atau mengetik kode <strong>{room.code}</strong> di halaman utama.
+                  </p>
                 </div>
-                <p className="text-xs text-slate-600">
-                  Minta peserta membuka aplikasi ini di HP atau laptop lain lalu masukkan kode <strong>{room.code}</strong> pada halaman utama.
-                </p>
               </div>
 
               {isHost ? (
-                <button
-                  type="button"
-                  onClick={() => sendPayload({ type: 'game:start' })}
-                  className="min-h-[52px] px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-display font-bold text-base inline-flex items-center gap-2 cursor-pointer"
-                >
-                  <Play className="w-5 h-5 fill-current" />
-                  <span>Mulai Pertandingan</span>
-                </button>
+                <div className="flex flex-col gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => sendPayload({ type: 'game:start' })}
+                    className="min-h-[52px] px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-display font-bold text-base inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Play className="w-5 h-5 fill-current" />
+                    <span>Mulai Pertandingan</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={generatingHarder}
+                    onClick={handleHostGenerateHarder}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-60 text-[#16233B] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    {generatingHarder ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                    )}
+                    <span>{generatingHarder ? 'Membuat Soal...' : 'Ganti Soal Baru (Gemini)'}</span>
+                  </button>
+                </div>
               ) : (
                 <p className="text-sm font-semibold text-slate-600">
                   Menunggu Host memulai pertandingan...
