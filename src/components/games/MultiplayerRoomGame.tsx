@@ -557,11 +557,11 @@ export function MultiplayerRoomGame({
             }))
           : (items as MultipleChoiceQuestion[]);
       await replaceCloudQuestions(room.code, mapped, players);
-    } catch {
-      // On static Netlify deployments without /api/gemini, allow swapping in a fresh shuffled local deck instead?
-      // Never fake Gemini output; show honest guidance.
+    } catch (err) {
       setErrorMsg(
-        'Pembuatan soal baru Gemini memerlukan server backend aktif. Di Netlify statis, Anda tetap bisa langsung bermain atau memakai tombol Main Lagi.'
+        err instanceof Error
+          ? err.message
+          : 'Gagal membuat soal baru dari Gemini. Pastikan backend aktif.'
       );
     } finally {
       setGeneratingHarder(false);

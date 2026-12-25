@@ -304,14 +304,29 @@ export interface GenerateGeminiPayload {
   fileData?: { mimeType: string; base64: string };
 }
 
+export function apiUrl(path: string): string {
+  const rawBase =
+    ((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL || '')
+      .trim()
+      .replace(/\/+$/, '');
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  return rawBase ? `${rawBase}${cleanPath}` : cleanPath;
+}
+
 export async function generateQuestionsWithGemini(
   payload: GenerateGeminiPayload
 ): Promise<{ questionType: GenerateGeminiPayload['questionType']; items: unknown[] }> {
-  const res = await fetch('/api/gemini/generate-questions', {
+  const res = await fetch(apiUrl('/api/gemini/generate-questions'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      'Backend Gemini belum aktif di host ini. Pastikan server berjalan atau fungsi Netlify + GEMINI_API_KEY sudah aktif.'
+    );
+  }
   const data = (await res.json().catch(() => ({}))) as {
     questionType?: GenerateGeminiPayload['questionType'];
     items?: unknown[];

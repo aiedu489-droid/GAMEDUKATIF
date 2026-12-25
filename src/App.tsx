@@ -25,6 +25,7 @@ import {
   SubjectFilter,
 } from './types/game';
 import {
+  apiUrl,
   bumpDifficultyTier,
   clearCustomCachedQuestions,
   clearScores,
@@ -186,11 +187,34 @@ export default function App() {
 
     const fillAllBuckets = async () => {
       try {
-        const healthRes = await fetch('/api/health');
-        if (!healthRes.ok) return;
+        const healthRes = await fetch(apiUrl('/api/health'));
+        if (!healthRes.ok) {
+          if (!cancelled) {
+            setAutoGeminiNote('Backend Gemini sedang tidak aktif.');
+          }
+          return;
+        }
+        const contentType = healthRes.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          if (!cancelled) {
+            setAutoGeminiNote(
+              'Backend Gemini belum aktif di host ini. Aktifkan server/Netlify Functions & GEMINI_API_KEY.'
+            );
+          }
+          return;
+        }
         const health = (await healthRes.json().catch(() => ({}))) as { geminiReady?: boolean };
-        if (!health.geminiReady || cancelled) return;
+        if (!health.geminiReady) {
+          if (!cancelled) {
+            setAutoGeminiNote('GEMINI_API_KEY belum aktif di server backend.');
+          }
+          return;
+        }
+        if (cancelled) return;
       } catch {
+        if (!cancelled) {
+          setAutoGeminiNote('Tidak dapat menghubungi backend Gemini.');
+        }
         return;
       }
 
